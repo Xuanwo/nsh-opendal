@@ -23,9 +23,9 @@ http-client = ["opendal/http-transport-reqwest", "opendal/executors-tokio"]
 updater = ["dep:futures-util", "dep:percent-encoding", "dep:url"]
 
 # Cloud and remote services (opt-in so apps pay only for backends they use).
-s3 = ["http-client", "opendal/services-s3", "opendal/reqsign-rustcrypto"]
-r2 = ["http-client", "opendal/services-r2", "opendal/reqsign-rustcrypto"]
-oss = ["http-client", "opendal/services-oss", "opendal/reqsign-rustcrypto"]
+s3 = ["http-client", "opendal/services-s3", "dep:opendal-core", "opendal-core/reqsign-default-crypto"]
+r2 = ["http-client", "opendal/services-r2", "dep:opendal-core", "opendal-core/reqsign-default-crypto"]
+oss = ["http-client", "opendal/services-oss", "dep:opendal-core", "opendal-core/reqsign-default-crypto"]
 gcs = ["http-client", "opendal/services-gcs", "opendal/reqsign-rustcrypto"]
 azblob = ["http-client", "opendal/services-azblob", "opendal/reqsign-rustcrypto"]
 webdav = ["http-client", "opendal/services-webdav"]
@@ -40,6 +40,10 @@ fs = ["opendal/services-fs"]
 [dependencies]
 nsh-core = "0.11"
 opendal = { version = "0.60", default-features = false }
+# S3, R2, and OSS only need reqsign's HMAC signer. Enable that provider
+# directly so these features do not pull reqsign's full RustCrypto RSA/p256
+# bundle, which conflicts with QuickJS's rsa/sha2 requirement.
+opendal-core = { version = "0.60", default-features = false, optional = true }
 futures-core = "0.3"
 log = "0.4"
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
