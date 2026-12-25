@@ -119,17 +119,31 @@ impl OpenDAL {
     }
 
     /// Opens a storage operator previously registered by the Rust host via
-    /// `nsh_opendal::register_named(name, operator)`.
+    /// `nsh_opendal::register_named(name, operator)` /
+    /// [`register_named_with`](crate::register_named_with), or in the current
+    /// engine's `NamedOperators` scope when one was injected through the
+    /// engine context.
     ///
-    /// Rejects with `ENOENT` if no operator is registered under `name`.
+    /// Default registrations use the built-in per-VM NSH HTTP client with
+    /// manual redirects and per-hop checks, ignoring any transport on the
+    /// operator's base context. Registrations explicitly opting into
+    /// `NamedTransport::HostSingleHop` preserve their trusted host-configured
+    /// HTTP transport (proxy, mTLS, or custom) and wrap it with this VM's
+    /// per-hop `capabilities.network` checks. In builds without `http-client`,
+    /// JS named HTTP requests are denied while local services and the stored
+    /// Rust host operator remain usable. Rejects with `ENOENT` if no operator
+    /// is registered under `name` in the applicable scope.
     pub fn named(name: String, sys: System) -> Result<Storage, JsError> {
-        let Some(op) = service::named_operator(&name) else {
+        let Some((op, transport)) = service::named_registration(&name) else {
             return Err(
                 JsError::Error(format!("no registered OpenDAL operator named `{name}`"))
                     .with_code("ENOENT"),
             );
         };
-        let op = service::attach_vm_transport(op, &sys)?;
+        let op = match transport {
+            service::NamedTransport::BuiltIn => service::attach_vm_transport(op, &sys)?,
+            service::NamedTransport::HostSingleHop => service::attach_host_transport(op, &sys)?,
+        };
         Ok(Storage::from_operator(op))
     }
 }
@@ -266,12 +280,29 @@ pub struct StorageCapabilities {
 #[class]
 pub struct Storage {
     op: Operator,
+    read_only: bool,
 }
 
 impl Storage {
     /// Wraps an existing [`opendal::Operator`] as an NSH `Storage` class.
     pub fn from_operator(op: Operator) -> Self {
-        Self { op }
+        let read_only = op.info().scheme() == "fs" && !op.info().capability().write();
+        Self { op, read_only }
+    }
+
+    fn ensure_writable(&self, syscall: &'static str, path: &str) -> Result<(), JsError> {
+        if !self.read_only {
+            return Ok(());
+        }
+        Err(JsError::access_denied(
+            format!(
+                "`{path}` is not writable: this fs operator was opened with a read-only capabilities.fs grant"
+            ),
+            "fs",
+            path,
+        )
+        .with("syscall", syscall)
+        .with("path", path))
     }
 
     /// Returns a reference to the underlying [`opendal::Operator`].
@@ -376,6 +407,7 @@ impl Storage {
         options: Option<WriteOptions>,
         sys: System,
     ) -> Result<Later<()>, JsError> {
+        self.ensure_writable("write", &path)?;
         let op = self.op.clone();
         let opts = options.unwrap_or_default();
         let pending = take_pending(&sys)?;
@@ -455,6 +487,7 @@ impl Storage {
 
     /// Deletes a single object or empty directory at `path`.
     pub fn delete(&self, path: String, sys: System) -> Result<Later<()>, JsError> {
+        self.ensure_writable("delete", &path)?;
         let op = self.op.clone();
         let pending = take_pending(&sys)?;
         Ok(Later::new(async move {
@@ -467,6 +500,7 @@ impl Storage {
 
     /// Recursively removes `path` and all entries under it.
     pub fn remove_all(&self, path: String, sys: System) -> Result<Later<()>, JsError> {
+        self.ensure_writable("removeAll", &path)?;
         let op = self.op.clone();
         let pending = take_pending(&sys)?;
         Ok(Later::new(async move {
@@ -481,6 +515,7 @@ impl Storage {
     /// Creates a directory marker at `path` (a trailing `/` is appended if
     /// missing).
     pub fn create_dir(&self, path: String, sys: System) -> Result<Later<()>, JsError> {
+        self.ensure_writable("createDir", &path)?;
         let op = self.op.clone();
         let dir_path = if path.ends_with('/') {
             path
@@ -498,6 +533,7 @@ impl Storage {
 
     /// Copies an object from `from` to `to`.
     pub fn copy(&self, from: String, to: String, sys: System) -> Result<Later<()>, JsError> {
+        self.ensure_writable("copy", &to)?;
         let op = self.op.clone();
         let pending = take_pending(&sys)?;
         Ok(Later::new(async move {
@@ -511,6 +547,7 @@ impl Storage {
 
     /// Renames (moves) an object from `from` to `to`.
     pub fn rename(&self, from: String, to: String, sys: System) -> Result<Later<()>, JsError> {
+        self.ensure_writable("rename", &to)?;
         let op = self.op.clone();
         let pending = take_pending(&sys)?;
         Ok(Later::new(async move {
@@ -561,6 +598,7 @@ impl Storage {
             )
             .with_code("ERR_OUT_OF_RANGE"));
         }
+        self.ensure_writable("presignWrite", &path)?;
         let op = self.op.clone();
         let pending = take_pending(&sys)?;
         Ok(Later::new::<JsError>(async move {
@@ -604,6 +642,7 @@ impl Storage {
         options: Option<WriteOptions>,
         sys: System,
     ) -> Result<Later<StorageWriter>, JsError> {
+        self.ensure_writable("openWriter", &path)?;
         let op = self.op.clone();
         let opts = options.unwrap_or_default();
         let pending = take_pending(&sys)?;

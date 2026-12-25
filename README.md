@@ -125,6 +125,34 @@ const uploads = OpenDAL.named("uploads");
 const data = await uploads.read("reports/q4.pdf");
 ```
 
+`register_named` and `NamedOperators::register` use the built-in per-VM NSH HTTP client by default (shared connection pool, manual redirects, and per-hop `capabilities.network` checks); any HTTP transport on the operator's base context is ignored. For a trusted host-configured single-hop transport, such as a custom proxy or mTLS setup, opt in per registration:
+
+```rust
+use nsh_opendal::{NamedTransport, register_named_with};
+
+register_named_with("private", op, NamedTransport::HostSingleHop);
+// Or on an engine scope:
+// named.register_with("private", op, NamedTransport::HostSingleHop);
+```
+
+`HostSingleHop` preserves the operator's base HTTP transport and wraps it with per-VM checks before every request and redirect hop. The host transport must return `3xx` redirect responses unchanged instead of following them internally and must not use OpenDAL's `HttpRedirect` extension. NSH refuses an `HttpRedirect` response, but that check happens after the host transport has already fetched it, so only opt in with a transport trusted to honor the single-hop contract.
+
+When `nsh-opendal` is built without the `http-client` feature, JS `OpenDAL.named` resolves a denying HTTP transport even if the host application enables OpenDAL HTTP services through Cargo feature unification. Local services remain usable, and the Rust host's stored operator keeps its own transport for direct Rust use.
+
+In a process running multiple NSH engines, inject a `NamedOperators` scope per engine through the engine context instead of relying on the process-wide table:
+
+```rust
+use nsh_core::element::EngineContext;
+use nsh_opendal::NamedOperators;
+
+let named = NamedOperators::new();
+named.register("uploads", op);
+let context = EngineContext::default().with(named);
+// Pass `context` via EngineConfig::context for that engine.
+```
+
+When an engine has a scoped `NamedOperators`, `OpenDAL.named` reads only that scope and never falls back to `register_named`'s process-wide table. Engines without a scope keep using the process-wide table.
+
 ## Private OTA and extension updates (`updater` feature)
 
 Enable the `updater` feature to serve NSH's `nsh/updater` downloads (app archives, APKs, OTA `.nshpkg`, extension `.nshpkg`, delta patches, manifests, and signatures) from a private OpenDAL backend while keeping NSH's Ed25519 signature and SHA-256 verification intact:
@@ -149,9 +177,10 @@ NSH's updater requires `https:` URLs in `nsh.json` and manifests; `UpdaterRouter
 
 ## Good to know
 
-- **Network capabilities are enforced per VM.** Every HTTP request and every redirect hop (up to 20 hops, refusing `https` to `http` downgrades and stripping `Authorization`/`Cookie`/`Proxy-Authorization` across origins) is checked against `capabilities.network`.
+- **Network capabilities are enforced per VM.** Every HTTP request and every redirect hop (up to 20 hops) is checked against `capabilities.network`. Redirects refuse `https` to `http` downgrades, strip all sensitive headers and `Host` across origins while preserving header sensitivity, and strip entity headers when `POST` or `303` redirects downgrade to `GET`. Cross-origin redirects also strip standard cloud credential headers even when upstream left them unmarked (such as `x-oss-security-token` and similar security tokens). Network denials and host `RefuseConnections` failures surface as typed NSH errors (`ERR_ACCESS_DENIED` with `permission: "network"` and `resource`, or the host's `JsError`); the `RefuseConnections` callback receives the redacted diagnostic URL so echoed targets do not leak signing query credentials. Built-in transports (JS `open` and default named registrations) share one `reqwest::Client` connection pool across VMs (each hop still checks its own VM's policy; dedicated timeout clients are the exception), with per-hop defaults of 30-second connect and 60-second idle read timeouts and no total deadline. A configured total timeout applies per hop request through that hop's response body, not across redirects or streaming; timeouts for `HostSingleHop` transports belong to the host transport.
+- **Named HTTP transport is explicit.** Default `register_named` and engine-scoped `register` ignore any HTTP transport on the operator's base context and attach the built-in per-VM NSH client with manual redirects and per-hop checks. Only a registration explicitly opting into `NamedTransport::HostSingleHop` preserves and wraps a trusted host-configured transport (proxy, mTLS, or custom). That host transport must return `3xx` redirect responses unchanged instead of following them internally; NSH authorizes, strips credentials, and replays each hop through it. If a host transport follows a redirect internally and returns OpenDAL's `HttpRedirect` extension, the wrapper refuses the response, but this fail-closed check cannot undo network I/O already performed, so auto-following transports must not be opted in.
 - **No implicit host credentials from JS.** When `OpenDAL.open("s3", ...)` or `OpenDAL.open("r2", ...)` is called from JS, `disable_config_load` and `disable_ec2_metadata` are enabled so JS cannot read host `~/.aws/credentials`, environment variables, or cloud IMDS endpoints.
-- **Local `fs` security note.** `OpenDAL.open("fs", { root })` checks `root` against `capabilities.fs`, but OpenDAL's `services::Fs` performs lexical path confinement and follows symlinks on the host OS. Use NSH's built-in `fs/promises` when strict `cap-std` symlink confinement is required.
+- **Local `fs` security note.** `OpenDAL.open("fs", { root })` checks `root` against `capabilities.fs`, rejects `atomic_write_dir`, and enforces read-only grants for JS mutating operations; a read-only `root` must already exist. OpenDAL's `services::Fs` performs lexical path confinement and follows symlinks on the host OS. Use NSH's built-in `fs/promises` when strict `cap-std` symlink confinement is required.
 - **Android TLS note.** When packaging an Android release app that uses HTTP-backed OpenDAL services with `rustls-platform-verifier`, ensure the app keeps NSH's `websocket` feature enabled if your NSH version gates Android verifier JNI initialization behind it.
 - **Ranges and read limits.** `read` / `readText` accept `{ offset, length }`. An explicit `length` returns up to that many bytes and returns fewer at EOF (empty bytes for `length: 0` or empty objects), while unbounded reads are capped at 64 MiB and reject larger objects with `ERR_FS_FILE_TOO_LARGE` while streaming; use `openReader` for larger objects. Reader chunks are at most 1 MiB, and overlapping `next()` calls reject with a `TypeError`.
 - **Streaming writer lifecycle.** `openWriter` keeps operations sequential. A failed or cancelled `close()` / `abort()` keeps the writer available to retry or abort, and dropping an unclosed writer starts a best-effort background abort when it was opened on a Tokio runtime.

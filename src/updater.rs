@@ -16,6 +16,7 @@ use std::time::Duration;
 use futures_util::TryStreamExt;
 use nsh_core::runtime::{UpdaterSink, set_updater_transport};
 use opendal::{ErrorKind, Operator};
+use percent_encoding::percent_decode_str;
 use url::Url;
 
 /// Default per-chunk / request stall timeout when reading update objects.
@@ -94,9 +95,9 @@ impl UpdaterRouter {
     }
 
     /// Resolves `url` to the matching `(Operator, object_key)`, rejecting any
-    /// unconfigured origin, prefix, or path traversal segment (`..`).
+    /// unconfigured origin, prefix, empty or unsafe decoded path segment.
     pub fn resolve(&self, url: &str) -> Result<(Operator, String), String> {
-        let parsed = Url::parse(url).map_err(|e| format!("invalid update URL `{url}`: {e}"))?;
+        let parsed = Url::parse(url).map_err(|e| format!("invalid update URL: {e}"))?;
         let origin = parsed.origin().ascii_serialization();
         let path = parsed.path();
 
@@ -107,22 +108,20 @@ impl UpdaterRouter {
             let Some(rest) = path.strip_prefix(&route.url_prefix) else {
                 continue;
             };
-            if rest.is_empty() || has_traversal_segment(rest) {
-                return Err(format!(
-                    "HTTP 403 forbidden update path `{path}` for `{url}`"
-                ));
-            }
+            let Some(decoded) = decode_path_segments(rest) else {
+                return Err("HTTP 403".to_owned());
+            };
             let key = if route.key_prefix.is_empty() {
-                rest.to_owned()
+                decoded
             } else if route.key_prefix.ends_with('/') {
-                format!("{}{rest}", route.key_prefix)
+                format!("{}{decoded}", route.key_prefix)
             } else {
-                format!("{}/{rest}", route.key_prefix)
+                format!("{}/{decoded}", route.key_prefix)
             };
             return Ok((route.operator.clone(), key));
         }
 
-        Err(format!("HTTP 403 no OpenDAL updater route matches `{url}`"))
+        Err("HTTP 403".to_owned())
     }
 
     /// Executes a synchronous updater download from byte offset `from`,
@@ -149,8 +148,30 @@ pub fn install_updater_transport(router: UpdaterRouter) {
     router.install();
 }
 
-fn has_traversal_segment(path: &str) -> bool {
-    path.split('/').any(|seg| seg == ".." || seg == ".")
+/// Decodes each URL path segment exactly once before building the OpenDAL
+/// object key, rejecting empty segments and decoded path traversal or
+/// separator characters.
+fn decode_path_segments(rest: &str) -> Option<String> {
+    let mut decoded = String::with_capacity(rest.len());
+    for raw in rest.split('/') {
+        if raw.is_empty() {
+            return None;
+        }
+        let segment = percent_decode_str(raw).decode_utf8().ok()?;
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.contains('/')
+            || segment.contains('\\')
+        {
+            return None;
+        }
+        if !decoded.is_empty() {
+            decoded.push('/');
+        }
+        decoded.push_str(&segment);
+    }
+    Some(decoded)
 }
 
 fn shared_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
@@ -179,7 +200,7 @@ async fn stream_object(
         .map_err(|err| format_updater_error(err, key))?;
 
     if !meta.is_file() {
-        return Err(format!("HTTP 404 update object `{key}` is not a file"));
+        return Err("HTTP 404".to_owned());
     }
 
     let total = meta.content_length();
@@ -210,7 +231,7 @@ async fn stream_object(
     while let Some(chunk) = tokio::time::timeout(timeout, stream.try_next())
         .await
         .map_err(|_| format!("timed out reading update stream `{key}`"))?
-        .map_err(|err| format!("failed reading update stream `{key}`: {err}"))?
+        .map_err(|err| format_updater_io_error(err, key))?
     {
         if chunk.is_empty() {
             continue;
@@ -229,15 +250,23 @@ async fn stream_object(
     Ok(())
 }
 
-/// Formats permanent OpenDAL errors with HTTP status codes recognized by
+/// Formats permanent OpenDAL errors as exact HTTP status strings recognized by
 /// NSH's `is_transient` retry classifier so 403/404 are not retried 5 times.
 fn format_updater_error(err: opendal::Error, key: &str) -> String {
     match err.kind() {
-        ErrorKind::NotFound => format!("HTTP 404 update object `{key}` not found: {err}"),
-        ErrorKind::PermissionDenied => {
-            format!("HTTP 403 permission denied reading `{key}`: {err}")
-        }
+        ErrorKind::NotFound => "HTTP 404".to_owned(),
+        ErrorKind::PermissionDenied => "HTTP 403".to_owned(),
         _ => format!("failed to fetch update object `{key}`: {err}"),
+    }
+}
+
+/// Maps stream read errors surfaced as `std::io::Error` with the same exact
+/// permanent status strings as [`format_updater_error`].
+fn format_updater_io_error(err: std::io::Error, key: &str) -> String {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => "HTTP 404".to_owned(),
+        std::io::ErrorKind::PermissionDenied => "HTTP 403".to_owned(),
+        _ => format!("failed reading update stream `{key}`: {err}"),
     }
 }
 
@@ -311,17 +340,41 @@ mod tests {
         assert!(!called);
     }
 
+    fn resolve_key(router: &UpdaterRouter, url: &str) -> String {
+        match router.resolve(url) {
+            Ok((_, key)) => key,
+            Err(err) => panic!("expected `{url}` to resolve, got `{err}`"),
+        }
+    }
+
+    fn resolve_error(router: &UpdaterRouter, url: &str) -> String {
+        match router.resolve(url) {
+            Ok((_, key)) => panic!("expected `{url}` to be forbidden, got key `{key}`"),
+            Err(err) => err,
+        }
+    }
+
     #[test]
-    fn rejects_unmatched_origin_traversal_and_maps_404() {
+    fn rejects_traversal_and_returns_exact_http_statuses() {
         let op = mem_op();
         let router = UpdaterRouter::new()
             .route("https://updates.example.com/pkg/", op, "releases/")
             .unwrap();
 
-        let err = router
-            .fetch("https://other.example.com/pkg/a", 0, &mut |_, _, _| Ok(()))
-            .unwrap_err();
-        assert!(err.contains("HTTP 403"));
+        assert_eq!(
+            resolve_error(&router, "https://other.example.com/pkg/a"),
+            "HTTP 403"
+        );
+        for url in [
+            "https://updates.example.com/pkg/../secret.txt",
+            "https://updates.example.com/pkg/%2e%2e/secret.txt",
+            "https://updates.example.com/pkg/..%2fsecret.txt",
+            "https://updates.example.com/pkg/a%2Fb.txt",
+            "https://updates.example.com/pkg/a%5Cb.txt",
+            "https://updates.example.com/pkg/nested//file.txt",
+        ] {
+            assert_eq!(resolve_error(&router, url), "HTTP 403", "{url}");
+        }
 
         let err = router
             .fetch(
@@ -330,6 +383,107 @@ mod tests {
                 &mut |_, _, _| Ok(()),
             )
             .unwrap_err();
-        assert!(err.contains("HTTP 404"));
+        assert_eq!(err, "HTTP 404");
+    }
+
+    #[test]
+    fn invalid_url_diagnostic_omits_raw_url() {
+        let op = mem_op();
+        let router = UpdaterRouter::new()
+            .route("https://updates.example.com/pkg/", op, "releases/")
+            .unwrap();
+
+        let err = resolve_error(&router, "not a url?token=secret-signature");
+        assert!(err.starts_with("invalid update URL:"), "{err}");
+        assert!(!err.contains("token"), "{err}");
+        assert!(!err.contains("not a url"), "{err}");
+    }
+
+    #[test]
+    fn percent_decodes_each_path_segment_once() {
+        let op = mem_op();
+        shared_runtime().unwrap().block_on(async {
+            op.write("releases/nested/app 1.nshpkg", b"space".to_vec())
+                .await
+                .unwrap();
+            op.write("releases/a%20b.txt", b"literal-percent".to_vec())
+                .await
+                .unwrap();
+            op.write("releases/a+b.txt", b"plus".to_vec())
+                .await
+                .unwrap();
+        });
+
+        let router = UpdaterRouter::new()
+            .route("https://updates.example.com/pkg/", op, "releases/")
+            .unwrap();
+
+        assert_eq!(
+            resolve_key(
+                &router,
+                "https://updates.example.com/pkg/nested/app%201.nshpkg"
+            ),
+            "releases/nested/app 1.nshpkg"
+        );
+        // Decode once: `%2520` -> literal `%20`, not a second decode to space.
+        assert_eq!(
+            resolve_key(&router, "https://updates.example.com/pkg/a%2520b.txt"),
+            "releases/a%20b.txt"
+        );
+        // Percent decoding is not form decoding: `+` stays `+`.
+        assert_eq!(
+            resolve_key(&router, "https://updates.example.com/pkg/a+b.txt"),
+            "releases/a+b.txt"
+        );
+
+        for (url, expected) in [
+            (
+                "https://updates.example.com/pkg/nested/app%201.nshpkg",
+                &b"space"[..],
+            ),
+            (
+                "https://updates.example.com/pkg/a%2520b.txt",
+                &b"literal-percent"[..],
+            ),
+            ("https://updates.example.com/pkg/a%2Bb.txt", &b"plus"[..]),
+        ] {
+            let mut received = Vec::new();
+            router
+                .fetch(url, 0, &mut |_, chunk, _| {
+                    received.extend_from_slice(chunk);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(received, expected, "{url}");
+        }
+    }
+
+    #[test]
+    fn maps_permanent_errors_to_exact_http_statuses() {
+        let not_found = opendal::Error::new(ErrorKind::NotFound, "missing object details");
+        assert_eq!(
+            format_updater_error(not_found, "releases/app.nshpkg"),
+            "HTTP 404"
+        );
+        let denied = opendal::Error::new(ErrorKind::PermissionDenied, "permission details");
+        assert_eq!(
+            format_updater_error(denied, "releases/app.nshpkg"),
+            "HTTP 403"
+        );
+
+        let stream_not_found =
+            std::io::Error::new(std::io::ErrorKind::NotFound, "stream disappeared");
+        assert_eq!(
+            format_updater_io_error(stream_not_found, "releases/app.nshpkg"),
+            "HTTP 404"
+        );
+        let stream_denied = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "stream permission details",
+        );
+        assert_eq!(
+            format_updater_io_error(stream_denied, "releases/app.nshpkg"),
+            "HTTP 403"
+        );
     }
 }
