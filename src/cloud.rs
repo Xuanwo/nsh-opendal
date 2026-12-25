@@ -164,6 +164,7 @@ where
 #[cfg(any(feature = "gcs", feature = "azblob"))]
 struct ExplicitProviderChain<C> {
     providers: Vec<Box<dyn opendal::reqsign_core::ProvideCredentialDyn<Credential = C>>>,
+    continue_on_error: bool,
 }
 
 #[cfg(any(feature = "gcs", feature = "azblob"))]
@@ -171,6 +172,7 @@ impl<C> fmt::Debug for ExplicitProviderChain<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ExplicitProviderChain")
             .field("providers_count", &self.providers.len())
+            .field("continue_on_error", &self.continue_on_error)
             .finish()
     }
 }
@@ -183,7 +185,14 @@ where
     fn new() -> Self {
         Self {
             providers: Vec::new(),
+            continue_on_error: false,
         }
+    }
+
+    #[cfg(feature = "gcs")]
+    fn with_fallback(mut self) -> Self {
+        self.continue_on_error = true;
+        self
     }
 
     fn push(mut self, provider: impl ProvideCredential<Credential = C> + 'static) -> Self {
@@ -206,14 +215,19 @@ where
     type Credential = C;
 
     async fn provide_credential(&self, ctx: &Context) -> ReqsignResult<Option<Self::Credential>> {
+        let mut last_error = None;
         for provider in &self.providers {
             match provider.provide_credential_dyn(ctx).await {
                 Ok(Some(credential)) => return Ok(Some(credential)),
                 Ok(None) => continue,
+                Err(err) if self.continue_on_error => last_error = Some(err),
                 Err(err) => return Err(err),
             }
         }
-        Ok(None)
+        match last_error {
+            Some(err) => Err(err),
+            None => Ok(None),
+        }
     }
 }
 
@@ -609,6 +623,11 @@ fn r2_builder_endpoint(base_endpoint: &str, bucket: &str) -> Result<String, JsEr
             "OpenDAL.open(\"r2\"): `endpoint` must be an HTTP(S) base URL without credentials, a query, or a fragment",
         )
     };
+    let unsupported = |detail: &str| {
+        config_invalid(format!(
+            "OpenDAL.open(\"r2\"): `endpoint` cannot be preserved through the isolated S3 builder ({detail})"
+        ))
+    };
     let (_, authority_and_path) = base_endpoint.split_once("://").ok_or_else(invalid)?;
     let mut url = url::Url::parse(base_endpoint).map_err(|_| invalid())?;
     if authority_and_path.starts_with(['/', '\\'])
@@ -626,25 +645,44 @@ fn r2_builder_endpoint(base_endpoint: &str, bucket: &str) -> Result<String, JsEr
             "OpenDAL.open(\"r2\"): `bucket` cannot be a dot segment",
         ));
     }
-    let base = url.as_str().trim_end_matches('/').to_owned();
+
+    // Match the native OpenDAL 0.60 R2 preset's resolved endpoint first.
     url.path_segments_mut()
         .map_err(|_| invalid())?
         .pop_if_empty()
         .push(bucket);
-    let desired = url.as_str().trim_end_matches('/').to_owned();
-    if desired != format!("{base}/{bucket}") {
-        return Err(config_invalid(
-            "OpenDAL.open(\"r2\"): `bucket` must not require path escaping",
+    let native_endpoint = url.as_str().trim_end_matches('/').to_owned();
+
+    // The generic S3 builder appends the raw bucket name, parses and trims the
+    // configured endpoint, strips `//<bucket>.`, and rewrites the global AWS
+    // endpoint. Only accept endpoints where we can prove those transformations
+    // produce the native R2 endpoint exactly; otherwise reject instead of
+    // silently routing to a different host or path.
+    let Some(target_base) = native_endpoint.strip_suffix(&format!("/{bucket}")) else {
+        return Err(unsupported(
+            "bucket name requires URL path escaping or contains path separators",
+        ));
+    };
+    let canonical_target = url::Url::parse(target_base).map_err(|_| invalid())?;
+    if canonical_target.as_str().trim_end_matches('/') != target_base {
+        return Err(unsupported(
+            "endpoint has repeated trailing slashes or non-canonical path segments",
         ));
     }
-    // `opendal-service-s3` strips one leading `//<bucket>.` occurrence from
-    // the configured endpoint before appending `/<bucket>`. Double each such
-    // occurrence so that strip becomes an identity operation and the resolved
-    // R2 endpoint and bucket path stay exact, including when the endpoint host
-    // label equals the bucket name.
+    if target_base == "https://s3.amazonaws.com" {
+        return Err(unsupported(
+            "the S3 builder rewrites this global AWS endpoint to a region endpoint",
+        ));
+    }
     let needle = format!("//{bucket}.");
-    let replacement = format!("//{bucket}.{bucket}.");
-    Ok(base.replace(&needle, &replacement))
+    let doubled = format!("//{bucket}.{bucket}.");
+    let candidate = target_base.replace(&needle, &doubled);
+    if candidate.replace(&needle, "//") != target_base {
+        return Err(unsupported(
+            "endpoint contains a bucket-like host or path prefix that the S3 builder rewrites",
+        ));
+    }
+    Ok(candidate)
 }
 
 #[cfg(feature = "oss")]
@@ -790,6 +828,7 @@ fn open_gcs(cfg: &BTreeMap<String, String>) -> Result<Operator, JsError> {
         match (token_provider, credential_provider) {
             (Some(token), Some(credential)) => builder.credential_provider(
                 ExplicitProviderChain::<Credential>::new()
+                    .with_fallback()
                     .push(token)
                     .push(credential),
             ),
@@ -1067,7 +1106,7 @@ mod tests {
             self.count.load(Ordering::SeqCst)
         }
 
-        #[cfg(any(feature = "s3", feature = "oss"))]
+        #[cfg(any(feature = "s3", feature = "oss", feature = "gcs"))]
         fn urls(&self) -> Vec<String> {
             self.urls.lock().unwrap().clone()
         }
@@ -1089,7 +1128,7 @@ mod tests {
         (sys, refused)
     }
 
-    #[cfg(any(feature = "azblob", feature = "oss"))]
+    #[cfg(any(feature = "s3", feature = "azblob", feature = "oss", feature = "gcs"))]
     fn vm_denial_fixture() -> JsError {
         JsError::Error("vm network capability denied".into())
             .with_code("ERR_TEST_VM_DENIED")
@@ -1317,6 +1356,97 @@ mod tests {
         assert_eq!(requests[0].target, "/127/test.txt");
     }
 
+    #[cfg(feature = "r2")]
+    fn native_r2_presign_location(endpoint: &str, bucket: &str) -> (String, String) {
+        let op = Operator::new(
+            opendal::services::R2::default()
+                .bucket(bucket)
+                .endpoint(endpoint)
+                .access_key_id("explicit-r2-ak")
+                .secret_access_key("explicit-r2-sk")
+                .disable_config_load(),
+        )
+        .unwrap();
+        let req =
+            block_on(op.presign_read("test.txt", std::time::Duration::from_secs(60))).unwrap();
+        let uri = url::Url::parse(&req.uri().to_string()).unwrap();
+        (uri.host_str().unwrap().to_owned(), uri.path().to_owned())
+    }
+
+    #[cfg(feature = "r2")]
+    #[test]
+    fn open_r2_preserves_supported_endpoint_shapes_and_rejects_builder_rewrites() {
+        let sys = test_system();
+        for (endpoint, expected_host, expected_path) in [
+            (
+                "https://r2.example.invalid/",
+                "r2.example.invalid",
+                "/example-bucket/test.txt",
+            ),
+            (
+                "https://s3.amazonaws.com/prefix",
+                "s3.amazonaws.com",
+                "/prefix/example-bucket/test.txt",
+            ),
+        ] {
+            let op = open_from_js(
+                "r2",
+                config(&[
+                    ("bucket", "example-bucket"),
+                    ("endpoint", endpoint),
+                    ("access_key_id", "explicit-r2-ak"),
+                    ("secret_access_key", "explicit-r2-sk"),
+                ]),
+                &sys,
+            )
+            .unwrap();
+            let req =
+                block_on(op.presign_read("test.txt", std::time::Duration::from_secs(60))).unwrap();
+            let uri = url::Url::parse(&req.uri().to_string()).unwrap();
+            assert_eq!(uri.host_str(), Some(expected_host), "{endpoint}");
+            assert_eq!(uri.path(), expected_path, "{endpoint}");
+        }
+
+        // These endpoints are accepted by OpenDAL's native R2 preset but the
+        // generic S3 builder would rewrite the host or collapse the path.
+        // Reject them explicitly instead of routing requests elsewhere.
+        for (endpoint, native_host, native_path) in [
+            (
+                "https://s3.amazonaws.com",
+                "s3.amazonaws.com",
+                "/example-bucket/test.txt",
+            ),
+            (
+                "https://s3.amazonaws.com/",
+                "s3.amazonaws.com",
+                "/example-bucket/test.txt",
+            ),
+            (
+                "https://example.com///",
+                "example.com",
+                "///example-bucket/test.txt",
+            ),
+        ] {
+            assert_eq!(
+                native_r2_presign_location(endpoint, "example-bucket"),
+                (native_host.to_owned(), native_path.to_owned()),
+                "native R2 preset resolution for {endpoint}"
+            );
+            let err = open_from_js(
+                "r2",
+                config(&[
+                    ("bucket", "example-bucket"),
+                    ("endpoint", endpoint),
+                    ("access_key_id", "explicit-r2-ak"),
+                    ("secret_access_key", "explicit-r2-sk"),
+                ]),
+                &sys,
+            )
+            .unwrap_err();
+            assert_eq!(err.code(), Some("EINVAL"), "{endpoint}: {err:?}");
+        }
+    }
+
     #[cfg(feature = "s3")]
     #[test]
     fn open_s3_rejects_host_managed_auth_options() {
@@ -1513,6 +1643,46 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "gcs")]
+    #[test]
+    fn open_gcs_whitespace_token_falls_back_to_explicit_inline_credential() {
+        let credential = google_credential("authorized_user");
+        let refusal = vm_denial_fixture();
+        let (sys, refused) = refusing_system_with(refusal);
+        let op = open_from_js(
+            "gcs",
+            config(&[
+                ("bucket", "example-bucket"),
+                ("token", "   "),
+                ("credential", credential.as_str()),
+            ]),
+            &sys,
+        )
+        .unwrap();
+
+        let err = block_on(op.read("test.txt")).unwrap_err();
+        let js = crate::error::from_opendal(err, "read", Some("test.txt"));
+        assert_eq!(js.code(), Some("EIO"));
+        assert_eq!(refused.count(), 1);
+        let urls = refused.urls();
+        assert!(
+            urls[0].contains("oauth2.googleapis.com"),
+            "expected fallback to inline credential, got {urls:?}"
+        );
+
+        // A whitespace-only token without an inline credential must fail
+        // locally without touching host credentials or the network.
+        let (sys, refused) = refusing_system();
+        let op = open_from_js(
+            "gcs",
+            config(&[("bucket", "example-bucket"), ("token", "   ")]),
+            &sys,
+        )
+        .unwrap();
+        assert!(block_on(op.read("test.txt")).is_err());
+        assert_eq!(refused.count(), 0);
+    }
+
     #[cfg(feature = "gdrive")]
     #[test]
     fn open_gdrive_explicit_tokens_reach_transport_and_rejects_credential_path() {
@@ -1609,7 +1779,10 @@ mod tests {
         fn start() -> Self {
             use std::io::{Read, Write};
             use std::net::TcpListener;
-            use std::time::Duration;
+            use std::time::{Duration, Instant};
+
+            const READ_TIMEOUT: Duration = Duration::from_secs(1);
+            const CONNECTION_DEADLINE: Duration = Duration::from_secs(2);
 
             let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -1634,29 +1807,38 @@ mod tests {
                     if stream.set_nonblocking(false).is_err() {
                         continue;
                     }
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
                     let mut raw = Vec::new();
                     let mut buf = [0u8; 1024];
+                    let header_deadline = Instant::now() + CONNECTION_DEADLINE;
                     let header_end = loop {
+                        let Some(remaining) =
+                            header_deadline.checked_duration_since(Instant::now())
+                        else {
+                            break None;
+                        };
+                        if stream
+                            .set_read_timeout(Some(remaining.min(READ_TIMEOUT)))
+                            .is_err()
+                        {
+                            break None;
+                        }
                         match stream.read(&mut buf) {
                             Ok(0) => break None,
                             Ok(n) => {
                                 raw.extend_from_slice(&buf[..n]);
+                                if raw.len() > 64 * 1024 {
+                                    break None;
+                                }
                                 if let Some(pos) =
                                     raw.windows(4).position(|window| window == b"\r\n\r\n")
                                 {
                                     break Some(pos + 4);
                                 }
                             }
-                            Err(err)
-                                if matches!(
-                                    err.kind(),
-                                    std::io::ErrorKind::Interrupted
-                                        | std::io::ErrorKind::WouldBlock
-                                ) =>
-                            {
-                                continue;
-                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                            // On Unix a blocking socket with a read timeout reports
+                            // the timeout as WouldBlock; treat it as bounded teardown.
                             Err(_) => break None,
                         }
                     };
@@ -1683,21 +1865,32 @@ mod tests {
                         headers.push((name, value));
                     }
                     let mut body = raw[header_end..].to_vec();
+                    if content_length > 1024 * 1024 {
+                        continue;
+                    }
+                    let body_deadline = Instant::now() + CONNECTION_DEADLINE;
                     while body.len() < content_length {
+                        let Some(remaining) = body_deadline.checked_duration_since(Instant::now())
+                        else {
+                            break;
+                        };
+                        if stream
+                            .set_read_timeout(Some(remaining.min(READ_TIMEOUT)))
+                            .is_err()
+                        {
+                            break;
+                        }
                         match stream.read(&mut buf) {
                             Ok(0) => break,
                             Ok(n) => body.extend_from_slice(&buf[..n]),
-                            Err(err)
-                                if matches!(
-                                    err.kind(),
-                                    std::io::ErrorKind::Interrupted
-                                        | std::io::ErrorKind::WouldBlock
-                                ) =>
-                            {
-                                continue;
-                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                            // A timed-out partial body is bounded teardown, not a
+                            // reason to keep waiting forever.
                             Err(_) => break,
                         }
+                    }
+                    if body.len() < content_length {
+                        continue;
                     }
                     body.truncate(content_length);
                     let recorded = RecordedRequest {
@@ -1759,6 +1952,33 @@ mod tests {
                 let _ = join.join();
             }
         }
+    }
+
+    #[cfg(any(
+        feature = "s3",
+        feature = "r2",
+        feature = "oss",
+        feature = "gcs",
+        feature = "azblob"
+    ))]
+    #[test]
+    fn local_server_drop_bounds_partial_request_teardown() {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+
+        let server = LocalServer::start();
+        let mut stream = std::net::TcpStream::connect(server.addr).unwrap();
+        stream
+            .write_all(b"GET /partial HTTP/1.1\r\nContent-Length: 10\r\n\r\nx")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        drop(server);
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "local server teardown was not bounded"
+        );
+        drop(stream);
     }
 
     #[cfg(any(feature = "s3", feature = "oss", feature = "gcs", feature = "azblob"))]
