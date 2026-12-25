@@ -23,8 +23,6 @@ pub const DEFAULT_MAX_LIST_ENTRIES: usize = 10_000;
 const MAX_PENDING_OPS: usize = 1024;
 /// Maximum in-flight bytes per VM across concurrent reads/writes (64 MiB).
 const MAX_IN_FLIGHT_BYTES: usize = 64 * 1024 * 1024;
-/// Maximum bytes buffered into one allocation step of a read or stream chunk.
-const READ_CHUNK_BYTES: usize = 1024 * 1024;
 /// Quota bucket for pending operations.
 const QUOTA_PENDING: &str = "opendal.pending";
 /// Quota bucket for in-flight bytes.
@@ -44,10 +42,6 @@ fn quota_exceeded_bytes() -> JsError {
     error::quota_exceeded(format!(
         "opendal exceeded the per-runtime limit of {MAX_IN_FLIGHT_BYTES} bytes in flight"
     ))
-}
-
-fn available_quota(quotas: &Quotas) -> usize {
-    MAX_IN_FLIGHT_BYTES.saturating_sub(quotas.held(QUOTA_BYTES))
 }
 
 fn reserve_quota(quotas: &Quotas, len: usize) -> Result<Held, JsError> {
@@ -642,7 +636,8 @@ impl Storage {
 
     /// Opens a streaming reader for `path` (reads in chunks via `next()`).
     ///
-    /// An explicit `length` returns at most that many bytes from `offset` and
+    /// Opens one stream per reader so chunks stay on one object snapshot. An
+    /// explicit `length` returns at most that many bytes from `offset` and
     /// ends cleanly at EOF. See `Storage.read` for the shared range options.
     pub fn open_reader(
         &self,
@@ -696,29 +691,22 @@ async fn open_reader_inner(
         })?;
     }
 
-    let mut req = op.reader_with(&path);
-    if let Some(ref etag) = opts.if_match {
-        req = req.if_match(etag);
-    }
-    if let Some(ref etag) = opts.if_none_match {
-        req = req.if_none_match(etag);
-    }
-    if let Some(ref version) = opts.version {
-        req = req.version(version);
-    }
-    req.await
-        .map_err(|err| error::from_opendal(err, "openReader", Some(&path)))?;
-
-    let remaining = opts.length;
+    let reader = build_reader(op, &path, &opts, "openReader").await?;
+    let (stream, skip, remaining, done) = if opts.length == Some(0) {
+        (None, 0, Some(0), true)
+    } else {
+        let (stream, skip) = open_read_stream(op, reader, &path, &opts, "openReader").await?;
+        (Some(stream), skip, opts.length, false)
+    };
     Ok(StorageReader {
         state: Arc::new(ReaderState {
-            op: op.clone(),
             path,
-            opts,
             inner: Mutex::new(ReaderInner {
-                position: start,
+                stream,
+                skip,
                 remaining,
-                done: remaining == Some(0),
+                done,
+                failed: None,
             }),
             reading: AtomicBool::new(false),
         }),
@@ -764,21 +752,21 @@ async fn open_writer_inner(
 
 /// State shared by all clones of a streaming reader handle.
 struct ReaderState {
-    op: Operator,
     path: String,
-    opts: ReadOptions,
     inner: Mutex<ReaderInner>,
     reading: AtomicBool,
 }
 
 struct ReaderInner {
-    position: u64,
+    stream: Option<opendal::BufferStream>,
+    skip: u64,
     remaining: Option<u64>,
     done: bool,
+    failed: Option<JsError>,
 }
 
 /// Marks one `next()` call in progress and clears it on drop, including task
-/// cancellation and delivery or dropping of the produced value.
+/// cancellation, delivery, and dropping of the produced value.
 struct ReaderReading(Arc<ReaderState>);
 
 impl Drop for ReaderReading {
@@ -808,6 +796,8 @@ pub struct StorageReader {
 impl StorageReader {
     /// Reads the next chunk of bytes, or resolves with `null` at EOF or after
     /// `close()`. Overlapping calls reject immediately with a `TypeError`.
+    /// A quota failure drops the stream and fails this reader rather than
+    /// retaining an oversized fetched chunk.
     pub fn next(&self, sys: System) -> Result<Later<Holding<Option<Vec<u8>>>>, JsError> {
         let reading = self.state.start_next()?;
         let pending = take_pending(&sys)?;
@@ -827,8 +817,11 @@ impl StorageReader {
         let state = self.state.clone();
         Ok(Later::new::<JsError>(async move {
             let mut inner = state.inner.lock().await;
-            inner.done = true;
+            inner.stream = None;
+            inner.skip = 0;
             inner.remaining = Some(0);
+            inner.done = true;
+            inner.failed = None;
             Ok(())
         }))
     }
@@ -839,68 +832,89 @@ async fn next_reader_chunk(
     quotas: &Quotas,
 ) -> Result<Holding<Option<Vec<u8>>>, JsError> {
     let mut inner = state.inner.lock().await;
-    if inner.done {
-        return Ok(Holding::unheld(None));
-    }
-    let target = match inner.remaining {
-        Some(remaining) => {
-            usize::try_from(remaining.min(READ_CHUNK_BYTES as u64)).unwrap_or(READ_CHUNK_BYTES)
+    loop {
+        if let Some(err) = &inner.failed {
+            return Err(err.clone());
         }
-        None => READ_CHUNK_BYTES,
-    };
-    if target == 0 {
-        inner.done = true;
-        return Ok(Holding::unheld(None));
-    }
-
-    let available = available_quota(quotas);
-    let budget = target.min(available);
-    if budget == 0 {
-        return Err(quota_exceeded_bytes());
-    }
-    let quota_limited = budget < target;
-    let request_len = budget + usize::from(quota_limited);
-    let position = inner.position;
-    let guard = reserve_quota(quotas, budget)?;
-    let buf = fetch_range(&state.op, &state.path, &state.opts, position, request_len).await?;
-    let actual = buf.len();
-    if actual > request_len {
-        return Err(read_unexpected_size(&state.path));
-    }
-    if actual > budget {
-        return Err(quota_exceeded_bytes());
-    }
-
-    let bytes = if actual > 0 { buf.to_vec() } else { Vec::new() };
-    let held = if actual == budget {
-        vec![guard]
-    } else {
-        drop(guard);
-        if actual > 0 {
-            vec![reserve_quota(quotas, actual)?]
-        } else {
-            Vec::new()
+        if inner.done {
+            return Ok(Holding::unheld(None));
         }
-    };
-
-    if actual > 0 {
-        inner.position = position
-            .checked_add(actual as u64)
-            .ok_or_else(|| read_unexpected_size(&state.path))?;
+        let Some(stream) = inner.stream.as_mut() else {
+            inner.done = true;
+            return Ok(Holding::unheld(None));
+        };
+        let next = next_stream_chunk(stream).await;
+        let mut buf = match next {
+            Some(Ok(buf)) => buf,
+            Some(Err(err)) if err.kind() == opendal::ErrorKind::RangeNotSatisfied => {
+                inner.stream = None;
+                inner.done = true;
+                return Ok(Holding::unheld(None));
+            }
+            Some(Err(err)) => {
+                let failure = error::from_opendal(err, "read", Some(&state.path));
+                inner.stream = None;
+                inner.done = true;
+                inner.failed = Some(failure.clone());
+                return Err(failure);
+            }
+            None => {
+                inner.stream = None;
+                inner.done = true;
+                return Ok(Holding::unheld(None));
+            }
+        };
+        if buf.is_empty() {
+            continue;
+        }
+        if inner.skip > 0 {
+            let len = buf.len() as u64;
+            if inner.skip >= len {
+                inner.skip -= len;
+                continue;
+            }
+            let start = inner.skip as usize;
+            inner.skip = 0;
+            buf = buf.slice(start..);
+            if buf.is_empty() {
+                continue;
+            }
+        }
+        let take = match inner.remaining {
+            Some(0) => {
+                inner.stream = None;
+                inner.done = true;
+                return Ok(Holding::unheld(None));
+            }
+            Some(remaining) => {
+                usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len())
+            }
+            None => buf.len(),
+        };
+        if take == 0 {
+            inner.stream = None;
+            inner.done = true;
+            return Ok(Holding::unheld(None));
+        }
+        let guard = match reserve_quota(quotas, take) {
+            Ok(guard) => guard,
+            Err(err) => {
+                // Do not retain an oversized fetched chunk after a quota error.
+                inner.stream = None;
+                inner.done = true;
+                inner.failed = Some(err.clone());
+                return Err(err);
+            }
+        };
+        let bytes = buf.slice(..take).to_vec();
         if let Some(remaining) = inner.remaining.as_mut() {
-            *remaining -= actual as u64;
+            *remaining -= take as u64;
             if *remaining == 0 {
+                inner.stream = None;
                 inner.done = true;
             }
         }
-    }
-    if actual < request_len {
-        inner.done = true;
-    }
-    if actual == 0 {
-        Ok(Holding::unheld(None))
-    } else {
-        Ok(Holding::new(Some(bytes), held))
+        return Ok(Holding::new(Some(bytes), vec![guard]));
     }
 }
 
@@ -1100,43 +1114,12 @@ fn read_too_large(path: &str, max_bytes: usize) -> JsError {
         .with("path", path)
 }
 
-fn read_unexpected_size(path: &str) -> JsError {
-    JsError::Error(format!("`{path}` read returned an unexpected byte count"))
-        .with_code("EIO")
-        .with("syscall", "read")
-        .with("path", path)
-}
-
-async fn fetch_range(
+async fn build_reader(
     op: &Operator,
     path: &str,
     opts: &ReadOptions,
-    offset: u64,
-    len: usize,
-) -> Result<opendal::Buffer, JsError> {
-    let Some(end) = offset.checked_add(len as u64) else {
-        return Ok(opendal::Buffer::new());
-    };
-    let mut req = op.read_with(path);
-    if let Some(ref etag) = opts.if_match {
-        req = req.if_match(etag);
-    }
-    if let Some(ref etag) = opts.if_none_match {
-        req = req.if_none_match(etag);
-    }
-    if let Some(ref version) = opts.version {
-        req = req.version(version);
-    }
-    match req.range(offset..end).limit(len as u64).await {
-        Ok(buf) => Ok(buf),
-        Err(err) if err.kind() == opendal::ErrorKind::RangeNotSatisfied => {
-            Ok(opendal::Buffer::new())
-        }
-        Err(err) => Err(error::from_opendal(err, "read", Some(path))),
-    }
-}
-
-async fn validate_zero_read(op: &Operator, path: &str, opts: &ReadOptions) -> Result<(), JsError> {
+    syscall: &'static str,
+) -> Result<opendal::Reader, JsError> {
     let mut req = op.reader_with(path);
     if let Some(ref etag) = opts.if_match {
         req = req.if_match(etag);
@@ -1148,8 +1131,43 @@ async fn validate_zero_read(op: &Operator, path: &str, opts: &ReadOptions) -> Re
         req = req.version(version);
     }
     req.await
-        .map(|_| ())
-        .map_err(|err| error::from_opendal(err, "read", Some(path)))
+        .map_err(|err| error::from_opendal(err, syscall, Some(path)))
+}
+
+fn uses_full_stream(op: &Operator) -> bool {
+    // OpenDAL 0.60's HTTP reader rejects 200 for non-full ranges, and its
+    // GitHub reader buffers non-full 200 bodies via `to_buffer`. Request one
+    // full streaming response and consume/skip locally for those services.
+    matches!(op.info().scheme(), "github" | "http")
+}
+
+async fn open_read_stream(
+    op: &Operator,
+    reader: opendal::Reader,
+    path: &str,
+    opts: &ReadOptions,
+    syscall: &'static str,
+) -> Result<(opendal::BufferStream, u64), JsError> {
+    let start = opts.offset.unwrap_or(0);
+    if uses_full_stream(op) {
+        let stream = reader
+            .into_stream(opendal::BytesRange::default())
+            .await
+            .map_err(|err| error::from_opendal(err, syscall, Some(path)))?;
+        Ok((stream, start))
+    } else {
+        let stream = reader
+            .into_stream(start..)
+            .await
+            .map_err(|err| error::from_opendal(err, syscall, Some(path)))?;
+        Ok((stream, 0))
+    }
+}
+
+async fn next_stream_chunk(
+    stream: &mut opendal::BufferStream,
+) -> Option<opendal::Result<opendal::Buffer>> {
+    std::future::poll_fn(|cx| std::pin::Pin::new(&mut *stream).poll_next(cx)).await
 }
 
 async fn read_bounded(
@@ -1164,76 +1182,81 @@ async fn read_bounded(
             JsError::Range("read: offset + length overflow".into()).with_code("ERR_OUT_OF_RANGE")
         })?;
     }
+    let reader = build_reader(op, path, opts, "read").await?;
     if opts.length == Some(0) {
-        validate_zero_read(op, path, opts).await?;
         return Ok(Holding::unheld(Vec::new()));
     }
-
+    let (mut stream, mut skip) = open_read_stream(op, reader, path, opts, "read").await?;
     let explicit = opts.length.map(|len| len as usize);
     let max_output = explicit.unwrap_or(max_bytes);
-    if explicit.is_none() && max_output == 0 {
-        let offset = opts.offset.unwrap_or(0);
-        let buf = fetch_range(op, path, opts, offset, 1).await?;
-        if buf.is_empty() {
-            return Ok(Holding::unheld(Vec::new()));
-        }
-        return Err(read_too_large(path, 0));
-    }
-
-    let mut position = opts.offset.unwrap_or(0);
     let mut collected = 0usize;
     let mut bytes = Vec::new();
     let mut held = Vec::new();
+
     loop {
         if explicit.is_some_and(|len| collected >= len) {
             break;
         }
-        let remaining_output = max_output - collected;
-        let chunk_cap = remaining_output.min(READ_CHUNK_BYTES);
-        let available = available_quota(quotas);
-        let budget = chunk_cap.min(available);
-        if budget == 0 {
-            return Err(quota_exceeded_bytes());
+        let next = next_stream_chunk(&mut stream).await;
+        let mut buf = match next {
+            Some(Ok(buf)) => buf,
+            Some(Err(err)) if err.kind() == opendal::ErrorKind::RangeNotSatisfied => break,
+            Some(Err(err)) => return Err(error::from_opendal(err, "read", Some(path))),
+            None => break,
+        };
+        if buf.is_empty() {
+            continue;
         }
-        let explicit_done_after = explicit.is_some() && budget == remaining_output;
-        let probe = !explicit_done_after
-            && (budget == available || (explicit.is_none() && budget == remaining_output));
-        let request_len = budget + usize::from(probe);
-        let guard = reserve_quota(quotas, budget)?;
-        let buf = fetch_range(op, path, opts, position, request_len).await?;
-        let actual = buf.len();
-        if actual > request_len {
-            return Err(read_unexpected_size(path));
-        }
-        if actual > budget {
-            if explicit.is_none() && budget == remaining_output {
-                return Err(read_too_large(path, max_output));
+        if skip > 0 {
+            let len = buf.len() as u64;
+            if skip >= len {
+                skip -= len;
+                continue;
             }
-            return Err(quota_exceeded_bytes());
-        }
-        if actual > 0 {
-            let piece = buf.to_bytes();
-            bytes.extend_from_slice(&piece[..]);
-        }
-        if actual == budget {
-            held.push(guard);
-        } else {
-            drop(guard);
-            if actual > 0 {
-                held.push(reserve_quota(quotas, actual)?);
+            let start = skip as usize;
+            skip = 0;
+            buf = buf.slice(start..);
+            if buf.is_empty() {
+                continue;
             }
         }
-        if actual > 0 {
-            position = position
-                .checked_add(actual as u64)
-                .ok_or_else(|| read_unexpected_size(path))?;
+        let allowed = match explicit {
+            Some(len) => len - collected,
+            None => max_output - collected,
+        };
+        if buf.len() > allowed {
+            if explicit.is_some() {
+                append_stream_slice(&mut bytes, &mut held, quotas, &buf, allowed)?;
+                break;
+            }
+            return Err(read_too_large(path, max_output));
         }
-        collected += actual;
-        if actual < request_len {
-            break;
-        }
+        let take = buf.len();
+        append_stream_slice(&mut bytes, &mut held, quotas, &buf, take)?;
+        collected += take;
     }
     Ok(Holding::new(bytes, held))
+}
+
+fn append_stream_slice(
+    bytes: &mut Vec<u8>,
+    held: &mut Vec<Held>,
+    quotas: &Quotas,
+    buf: &opendal::Buffer,
+    take: usize,
+) -> Result<(), JsError> {
+    if take == 0 {
+        return Ok(());
+    }
+    // Reserve quota for the JS-visible slice before copying it. Backend
+    // read-ahead beyond `take` stays in the transient Buffer and is dropped
+    // here; no pending slice is retained across calls.
+    let slice = buf.slice(..take);
+    let guard = reserve_quota(quotas, take)?;
+    let piece = slice.to_bytes();
+    bytes.extend_from_slice(&piece[..]);
+    held.push(guard);
+    Ok(())
 }
 
 async fn write_with_options(
@@ -1550,40 +1573,26 @@ mod tests {
 
     #[tokio::test]
     async fn read_quota_is_reserved_incrementally_and_released_on_failure() {
-        let op = memory_operator().await;
-        op.write("large", vec![b'x'; READ_CHUNK_BYTES * 2])
-            .await
-            .unwrap();
+        let (op, state) = recording_operator_chunked(b"abcdefghijkl".to_vec(), 4);
         let quotas = Quotas::default();
-        let pre_reserved = MAX_IN_FLIGHT_BYTES - (READ_CHUNK_BYTES + 1);
+        let pre_reserved = MAX_IN_FLIGHT_BYTES - 8;
         let pre = quotas
             .reserve(QUOTA_BYTES, pre_reserved, MAX_IN_FLIGHT_BYTES)
             .unwrap();
 
-        let err = read_bounded(
-            &op,
-            "large",
-            &read_options(None, None),
-            DEFAULT_MAX_READ_BYTES,
-            &quotas,
-        )
-        .await
-        .unwrap_err();
+        let err = read_bounded(&op, "obj", &read_options(None, None), 12, &quotas)
+            .await
+            .unwrap_err();
         assert_eq!(err.code(), Some(codes::QUOTA_EXCEEDED));
+        assert_eq!(state.requests().len(), 1);
         assert_eq!(quotas.held(QUOTA_BYTES), pre_reserved);
         drop(pre);
         assert_eq!(quotas.held(QUOTA_BYTES), 0);
 
-        op.write("small", "hello").await.unwrap();
-        let holding = read_bounded(
-            &op,
-            "small",
-            &read_options(None, None),
-            DEFAULT_MAX_READ_BYTES,
-            &quotas,
-        )
-        .await
-        .unwrap();
+        let (op, _state) = recording_operator_chunked(b"hello".to_vec(), 2);
+        let holding = read_bounded(&op, "small", &read_options(None, None), 5, &quotas)
+            .await
+            .unwrap();
         assert_eq!(holding.value, b"hello");
         assert_eq!(quotas.held(QUOTA_BYTES), 5);
         drop(holding);
@@ -2112,6 +2121,7 @@ mod tests {
         content: Vec<u8>,
         requests: StdMutex<Vec<RecordedRead>>,
         gate: Option<Arc<ReadGate>>,
+        chunk_size: Option<usize>,
     }
 
     impl RecordingReadState {
@@ -2129,6 +2139,23 @@ mod tests {
         if_match: Option<String>,
         if_none_match: Option<String>,
         version: Option<String>,
+    }
+
+    struct RecordingStream {
+        buf: Buffer,
+        chunk_size: usize,
+    }
+
+    impl oio::ReadStream for RecordingStream {
+        async fn read(&mut self) -> OdResult<Buffer> {
+            if self.buf.is_empty() {
+                return Ok(Buffer::new());
+            }
+            let take = self.buf.len().min(self.chunk_size.max(1));
+            let head = self.buf.slice(..take);
+            self.buf = self.buf.slice(take..);
+            Ok(head)
+        }
     }
 
     impl RecordingReader {
@@ -2167,9 +2194,11 @@ mod tests {
                 gate.release.notified().await;
             }
             let metadata = MetadataBuilder::file(self.state.content.len() as u64).build();
+            let buf = self.slice(range);
+            let chunk_size = self.state.chunk_size.unwrap_or(buf.len().max(1));
             Ok((
                 RpRead::new(metadata),
-                Box::new(self.slice(range)) as Box<dyn oio::ReadStreamDyn>,
+                Box::new(RecordingStream { buf, chunk_size }) as Box<dyn oio::ReadStreamDyn>,
             ))
         }
 
@@ -2296,11 +2325,13 @@ mod tests {
     fn recording_operator_with(
         content: impl Into<Vec<u8>>,
         gate: Option<Arc<ReadGate>>,
+        chunk_size: Option<usize>,
     ) -> (Operator, Arc<RecordingReadState>) {
         let state = Arc::new(RecordingReadState {
             content: content.into(),
             requests: StdMutex::new(Vec::new()),
             gate,
+            chunk_size,
         });
         let op = Operator::from_parts(
             OperationContext::new(),
@@ -2312,11 +2343,18 @@ mod tests {
     }
 
     fn recording_operator(content: impl Into<Vec<u8>>) -> (Operator, Arc<RecordingReadState>) {
-        recording_operator_with(content, None)
+        recording_operator_with(content, None, None)
+    }
+
+    fn recording_operator_chunked(
+        content: impl Into<Vec<u8>>,
+        chunk_size: usize,
+    ) -> (Operator, Arc<RecordingReadState>) {
+        recording_operator_with(content, None, Some(chunk_size))
     }
 
     #[tokio::test]
-    async fn read_requests_are_bounded_and_preserve_conditions() {
+    async fn read_opens_one_stream_and_preserves_conditions_and_short_reads() {
         let (op, state) = recording_operator(b"0123456789".to_vec());
         let quotas = Quotas::default();
 
@@ -2329,17 +2367,15 @@ mod tests {
         };
         let holding = read_bounded(&op, "obj", &opts, 1, &quotas).await.unwrap();
         assert_eq!(holding.value, b"2");
-        let requests = state.requests();
-        assert_eq!(requests.len(), 1);
         assert_eq!(
-            requests[0],
-            RecordedRead {
+            state.requests(),
+            vec![RecordedRead {
                 offset: 2,
-                size: Some(1),
+                size: None,
                 if_match: Some("etag-1".into()),
                 if_none_match: Some("etag-2".into()),
                 version: Some("v1".into()),
-            }
+            }]
         );
         drop(holding);
         assert_eq!(quotas.held(QUOTA_BYTES), 0);
@@ -2351,11 +2387,7 @@ mod tests {
         assert_eq!(holding.value, b"89");
         let requests = state.requests();
         assert_eq!(requests.len(), 1);
-        assert_eq!(
-            (requests[0].offset, requests[0].size),
-            (8, Some(5)),
-            "short explicit reads make one bounded request"
-        );
+        assert_eq!((requests[0].offset, requests[0].size), (8, None));
         drop(holding);
 
         state.clear_requests();
@@ -2365,99 +2397,71 @@ mod tests {
         assert!(holding.value.is_empty());
         assert!(
             state.requests().is_empty(),
-            "length: 0 must not issue a range request"
+            "length: 0 must not open a stream"
         );
         drop(holding);
 
-        let content = vec![b'z'; READ_CHUNK_BYTES + 5];
-        let (op, state) = recording_operator(content.clone());
-        let chunked = ReadOptions {
-            if_match: Some("chunk-etag".into()),
-            version: Some("chunk-v1".into()),
-            ..ReadOptions::default()
-        };
-        let max = READ_CHUNK_BYTES + 3;
-        let err = read_bounded(&op, "obj", &chunked, max, &quotas)
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), Some("ERR_FS_FILE_TOO_LARGE"));
-        let requests = state.requests();
-        assert_eq!(
-            requests
-                .iter()
-                .map(|request| (request.offset, request.size))
-                .collect::<Vec<_>>(),
-            vec![
-                (0, Some(READ_CHUNK_BYTES as u64)),
-                (READ_CHUNK_BYTES as u64, Some(4)),
-            ]
-        );
-        assert_eq!(
-            requests
-                .iter()
-                .map(|request| request.size.unwrap())
-                .sum::<u64>(),
-            (max + 1) as u64,
-            "unbounded reads request the cap plus one overflow byte"
-        );
-        for request in &requests {
-            assert_eq!(request.if_match.as_deref(), Some("chunk-etag"));
-            assert_eq!(request.version.as_deref(), Some("chunk-v1"));
-        }
-        assert_eq!(quotas.held(QUOTA_BYTES), 0);
-
-        state.clear_requests();
-        let holding = read_bounded(&op, "obj", &chunked, content.len(), &quotas)
-            .await
-            .unwrap();
-        assert_eq!(holding.value, content);
-        let requests = state.requests();
-        assert_eq!(
-            requests
-                .iter()
-                .map(|request| (request.offset, request.size))
-                .collect::<Vec<_>>(),
-            vec![
-                (0, Some(READ_CHUNK_BYTES as u64)),
-                (READ_CHUNK_BYTES as u64, Some(6)),
-            ]
-        );
-        for request in &requests {
-            assert_eq!(request.if_match.as_deref(), Some("chunk-etag"));
-            assert_eq!(request.version.as_deref(), Some("chunk-v1"));
-        }
-        assert_eq!(quotas.held(QUOTA_BYTES), content.len());
-        drop(holding);
-        assert_eq!(quotas.held(QUOTA_BYTES), 0);
-
-        let (op, state) = recording_operator(Vec::<u8>::new());
-        state.clear_requests();
+        let (op, state) = recording_operator(Vec::new());
         let holding = read_bounded(&op, "obj", &read_options(None, None), 8, &quotas)
             .await
             .unwrap();
         assert!(holding.value.is_empty());
         let requests = state.requests();
         assert_eq!(requests.len(), 1);
-        assert_eq!((requests[0].offset, requests[0].size), (0, Some(9)));
+        assert_eq!((requests[0].offset, requests[0].size), (0, None));
     }
 
     #[tokio::test]
-    async fn read_low_quota_bounds_requests_and_releases_reservations() {
-        let content = vec![b'q'; READ_CHUNK_BYTES];
-        let (op, state) = recording_operator(content);
+    async fn read_streams_chunks_without_reopening_and_probes_one_extra_byte() {
+        let content = b"abcdefghij".to_vec();
+        let (op, state) = recording_operator_chunked(content.clone(), 4);
+        let quotas = Quotas::default();
+        let opts = ReadOptions {
+            if_match: Some("chunk-etag".into()),
+            version: Some("chunk-v1".into()),
+            ..ReadOptions::default()
+        };
+
+        let err = read_bounded(&op, "obj", &opts, 8, &quotas)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Some("ERR_FS_FILE_TOO_LARGE"));
+        assert_eq!(state.requests().len(), 1);
+        assert_eq!(state.requests()[0].if_match.as_deref(), Some("chunk-etag"));
+        assert_eq!(state.requests()[0].version.as_deref(), Some("chunk-v1"));
+        assert_eq!(quotas.held(QUOTA_BYTES), 0);
+
+        state.clear_requests();
+        let holding = read_bounded(&op, "obj", &opts, content.len(), &quotas)
+            .await
+            .unwrap();
+        assert_eq!(holding.value, content);
+        assert_eq!(state.requests().len(), 1);
+        assert_eq!(quotas.held(QUOTA_BYTES), content.len());
+        drop(holding);
+        assert_eq!(quotas.held(QUOTA_BYTES), 0);
+
+        state.clear_requests();
+        let holding = read_bounded(&op, "obj", &read_options(None, Some(2)), 2, &quotas)
+            .await
+            .unwrap();
+        assert_eq!(holding.value, b"ab");
+        assert_eq!(state.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn read_low_quota_bounds_copy_and_releases_reservations() {
+        let (op, state) = recording_operator(b"abcdefgh".to_vec());
         let quotas = Quotas::default();
         let pre_reserved = MAX_IN_FLIGHT_BYTES - 4;
         let pre = quotas
             .reserve(QUOTA_BYTES, pre_reserved, MAX_IN_FLIGHT_BYTES)
             .unwrap();
-
         let err = read_bounded(&op, "obj", &read_options(None, None), 8, &quotas)
             .await
             .unwrap_err();
         assert_eq!(err.code(), Some(codes::QUOTA_EXCEEDED));
-        let requests = state.requests();
-        assert_eq!(requests.len(), 1);
-        assert_eq!((requests[0].offset, requests[0].size), (0, Some(5)));
+        assert_eq!(state.requests().len(), 1);
         assert_eq!(quotas.held(QUOTA_BYTES), pre_reserved);
         drop(pre);
         assert_eq!(quotas.held(QUOTA_BYTES), 0);
@@ -2472,9 +2476,7 @@ mod tests {
             .unwrap();
         assert_eq!(holding.value, b"ab");
         assert_eq!(quotas.held(QUOTA_BYTES), MAX_IN_FLIGHT_BYTES);
-        let requests = state.requests();
-        assert_eq!(requests.len(), 1);
-        assert_eq!((requests[0].offset, requests[0].size), (0, Some(3)));
+        assert_eq!(state.requests().len(), 1);
         drop(holding);
         assert_eq!(quotas.held(QUOTA_BYTES), MAX_IN_FLIGHT_BYTES - 2);
         drop(pre);
@@ -2482,9 +2484,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reader_requests_are_bounded_and_failed_next_retains_no_pending() {
-        let content = vec![b'r'; READ_CHUNK_BYTES + 5];
-        let (op, state) = recording_operator(content);
+    async fn reader_streams_chunks_once_and_honors_explicit_length_and_quota() {
+        let (op, state) = recording_operator_chunked(b"abcdefghij".to_vec(), 4);
         let quotas = Quotas::default();
         let reader = open_reader_inner(&op, "obj".into(), ReadOptions::default())
             .await
@@ -2492,24 +2493,44 @@ mod tests {
         assert!(state.requests().is_empty());
 
         let first = next_reader_chunk(&reader.state, &quotas).await.unwrap();
-        assert_eq!(first.value.as_ref().unwrap().len(), READ_CHUNK_BYTES);
+        assert_eq!(first.value.as_deref(), Some(b"abcd".as_slice()));
+        assert_eq!(quotas.held(QUOTA_BYTES), 4);
         let requests = state.requests();
         assert_eq!(requests.len(), 1);
-        assert_eq!(
-            (requests[0].offset, requests[0].size),
-            (0, Some(READ_CHUNK_BYTES as u64))
-        );
+        assert_eq!((requests[0].offset, requests[0].size), (0, None));
         drop(first);
         assert_eq!(quotas.held(QUOTA_BYTES), 0);
 
         let second = next_reader_chunk(&reader.state, &quotas).await.unwrap();
-        assert_eq!(second.value.as_ref().unwrap().len(), 5);
-        let requests = state.requests();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(
-            (requests[1].offset, requests[1].size),
-            (READ_CHUNK_BYTES as u64, Some(READ_CHUNK_BYTES as u64))
+        assert_eq!(second.value.as_deref(), Some(b"efgh".as_slice()));
+        drop(second);
+        let third = next_reader_chunk(&reader.state, &quotas).await.unwrap();
+        assert_eq!(third.value.as_deref(), Some(b"ij".as_slice()));
+        drop(third);
+        assert!(
+            next_reader_chunk(&reader.state, &quotas)
+                .await
+                .unwrap()
+                .value
+                .is_none()
         );
+        assert_eq!(
+            state.requests().len(),
+            1,
+            "next must reuse the opened stream"
+        );
+
+        state.clear_requests();
+        let reader = open_reader_inner(&op, "obj".into(), read_options(Some(1), Some(5)))
+            .await
+            .unwrap();
+        let first = next_reader_chunk(&reader.state, &quotas).await.unwrap();
+        assert_eq!(first.value.as_deref(), Some(b"bcde".as_slice()));
+        assert_eq!(quotas.held(QUOTA_BYTES), 4);
+        drop(first);
+        let second = next_reader_chunk(&reader.state, &quotas).await.unwrap();
+        assert_eq!(second.value.as_deref(), Some(b"f".as_slice()));
+        assert_eq!(quotas.held(QUOTA_BYTES), 1);
         drop(second);
         assert!(
             next_reader_chunk(&reader.state, &quotas)
@@ -2518,28 +2539,11 @@ mod tests {
                 .value
                 .is_none()
         );
-        assert_eq!(state.requests().len(), 2);
-
-        state.clear_requests();
-        let reader = open_reader_inner(&op, "obj".into(), read_options(Some(2), Some(1)))
-            .await
-            .unwrap();
-        let tiny = next_reader_chunk(&reader.state, &quotas).await.unwrap();
-        assert_eq!(tiny.value.as_ref().unwrap().len(), 1);
         let requests = state.requests();
         assert_eq!(requests.len(), 1);
-        assert_eq!((requests[0].offset, requests[0].size), (2, Some(1)));
-        drop(tiny);
-        assert!(
-            next_reader_chunk(&reader.state, &quotas)
-                .await
-                .unwrap()
-                .value
-                .is_none()
-        );
-        assert_eq!(state.requests().len(), 1);
+        assert_eq!((requests[0].offset, requests[0].size), (1, None));
 
-        let (op, state) = recording_operator(vec![b'k'; READ_CHUNK_BYTES]);
+        let (op, state) = recording_operator(vec![b'k'; 1000]);
         let quotas = Quotas::default();
         let pre_reserved = MAX_IN_FLIGHT_BYTES - 4;
         let pre = quotas
@@ -2550,23 +2554,46 @@ mod tests {
             .unwrap();
         let err = next_reader_chunk(&reader.state, &quotas).await.unwrap_err();
         assert_eq!(err.code(), Some(codes::QUOTA_EXCEEDED));
-        let requests = state.requests();
-        assert_eq!(requests.len(), 1);
-        assert_eq!((requests[0].offset, requests[0].size), (0, Some(5)));
-        assert_eq!(quotas.held(QUOTA_BYTES), pre_reserved);
+        assert_eq!(state.requests().len(), 1);
+        {
+            let inner = reader.state.inner.lock().await;
+            assert!(inner.stream.is_none());
+            assert!(inner.done);
+            assert!(inner.failed.is_some());
+        }
         drop(pre);
-
-        let chunk = next_reader_chunk(&reader.state, &quotas).await.unwrap();
-        assert_eq!(chunk.value.as_ref().unwrap().len(), READ_CHUNK_BYTES);
-        let requests = state.requests();
-        assert_eq!(requests.len(), 2);
+        let err = next_reader_chunk(&reader.state, &quotas).await.unwrap_err();
+        assert_eq!(err.code(), Some(codes::QUOTA_EXCEEDED));
         assert_eq!(
-            (requests[1].offset, requests[1].size),
-            (0, Some(READ_CHUNK_BYTES as u64)),
-            "failed next must not advance or retain the quota-skipped range"
+            state.requests().len(),
+            1,
+            "failed next must not refetch or retain a pending slice"
         );
-        drop(chunk);
-        assert_eq!(quotas.held(QUOTA_BYTES), 0);
+    }
+
+    #[tokio::test]
+    async fn reader_snapshot_survives_overwrite_between_next_calls() {
+        let op = memory_operator().await;
+        let old = vec![b'A'; 2 * 1024 * 1024];
+        let new = vec![b'B'; 2 * 1024 * 1024];
+        op.write("obj", old.clone()).await.unwrap();
+        let quotas = Quotas::default();
+        let reader = open_reader_inner(&op, "obj".into(), ReadOptions::default())
+            .await
+            .unwrap();
+
+        let first = next_reader_chunk(&reader.state, &quotas).await.unwrap();
+        let mut actual = first.value.clone().unwrap();
+        drop(first);
+        op.write("obj", new).await.unwrap();
+        loop {
+            let chunk = next_reader_chunk(&reader.state, &quotas).await.unwrap();
+            let Some(bytes) = chunk.value else {
+                break;
+            };
+            actual.extend_from_slice(&bytes);
+        }
+        assert_eq!(actual, old);
     }
 
     #[tokio::test]
@@ -2603,8 +2630,7 @@ mod tests {
             started: Notify::new(),
             release: Notify::new(),
         });
-        let (op, _state) =
-            recording_operator_with(vec![b'c'; READ_CHUNK_BYTES], Some(gate.clone()));
+        let (op, _state) = recording_operator_with(vec![b'c'; 64], Some(gate.clone()), None);
         let quotas = Quotas::default();
         let reader = open_reader_inner(&op, "obj".into(), ReadOptions::default())
             .await
@@ -2725,36 +2751,267 @@ mod tests {
         assert_eq!(err.code(), Some("ERR_OUT_OF_RANGE"));
     }
 
+    #[cfg(feature = "http")]
     #[tokio::test]
-    async fn reader_applies_quota_per_chunk_and_limits_to_length() {
-        let op = memory_operator().await;
-        op.write("large", vec![b'y'; READ_CHUNK_BYTES + 5])
-            .await
-            .unwrap();
+    async fn http_server_ignoring_range_streams_full_body_and_skips_locally() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        use opendal::{HttpBody, HttpTransport, HttpTransporter};
+
+        struct LoopbackTransport;
+
+        impl HttpTransport for LoopbackTransport {
+            async fn fetch(
+                &self,
+                req: http::Request<Buffer>,
+            ) -> OdResult<http::Response<HttpBody>> {
+                let uri = req.uri();
+                let address = format!(
+                    "{}:{}",
+                    uri.host().expect("request host must exist"),
+                    uri.port_u16().unwrap_or(80)
+                );
+                let mut stream = TcpStream::connect(address).map_err(|err| {
+                    opendal::Error::new(ErrorKind::Unexpected, "loopback connect failed")
+                        .set_source(err)
+                })?;
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let path = uri
+                    .path_and_query()
+                    .map(|value| value.as_str())
+                    .unwrap_or("/");
+                let mut raw = format!(
+                    "{} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+                    req.method(),
+                    uri.authority().expect("request authority must exist")
+                );
+                for (name, value) in req.headers() {
+                    raw.push_str(&format!("{name}: {}\r\n", value.to_str().unwrap()));
+                }
+                raw.push_str("\r\n");
+                stream.write_all(raw.as_bytes()).unwrap();
+                let mut response = Vec::new();
+                stream.read_to_end(&mut response).unwrap();
+                let head_end = response
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .expect("response must contain headers");
+                let head = String::from_utf8_lossy(&response[..head_end]);
+                let mut lines = head.lines();
+                let status = lines
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse::<u16>()
+                    .unwrap();
+                let mut builder = http::Response::builder().status(status);
+                let mut content_length = None;
+                for line in lines {
+                    let Some((name, value)) = line.split_once(':') else {
+                        continue;
+                    };
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse::<u64>().ok();
+                    } else {
+                        builder = builder.header(name.trim(), value.trim());
+                    }
+                }
+                let body = Buffer::from(response[head_end + 4..].to_vec());
+                let body = HttpBody::new(futures_util::stream::iter([Ok(body)]), content_length);
+                Ok(builder.body(body).unwrap())
+            }
+        }
+
+        let body = b"0123456789".to_vec();
+        let expected_requests = 4;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut ranges = Vec::new();
+            for _ in 0..expected_requests {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 512];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = stream.read(&mut chunk).unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..read]);
+                }
+                let text = String::from_utf8_lossy(&request);
+                ranges.push(text.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("range")
+                        .then(|| value.trim().to_owned())
+                }));
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(header.as_bytes()).unwrap();
+                stream.write_all(&body).unwrap();
+                stream.flush().unwrap();
+            }
+            ranges
+        });
+
+        opendal::install_default();
+        let op = Operator::via_iter("http", [("endpoint".to_owned(), endpoint)]).unwrap();
+        let ctx = op
+            .base_context()
+            .with_http_transport(HttpTransporter::new(LoopbackTransport));
+        let op = op.with_context(ctx);
         let quotas = Quotas::default();
-        let reader = open_reader_inner(
+        let holding = read_bounded(
             &op,
-            "large".into(),
-            read_options(Some(1), Some(READ_CHUNK_BYTES as u64 + 2)),
+            "file",
+            &ReadOptions {
+                offset: Some(2),
+                length: Some(4),
+                ..ReadOptions::default()
+            },
+            4,
+            &quotas,
         )
         .await
         .unwrap();
+        assert_eq!(holding.value, b"2345");
+        drop(holding);
 
-        let first = next_reader_chunk(&reader.state, &quotas).await.unwrap();
-        let value = first.value.clone().unwrap();
-        assert_eq!(value.len(), READ_CHUNK_BYTES);
-        assert_eq!(quotas.held(QUOTA_BYTES), READ_CHUNK_BYTES);
-        drop(first);
+        let holding = read_bounded(&op, "file", &read_options(Some(8), Some(5)), 5, &quotas)
+            .await
+            .unwrap();
+        assert_eq!(holding.value, b"89");
+        drop(holding);
+
+        let err = read_bounded(&op, "file", &read_options(None, None), 8, &quotas)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Some("ERR_FS_FILE_TOO_LARGE"));
         assert_eq!(quotas.held(QUOTA_BYTES), 0);
 
-        let second = next_reader_chunk(&reader.state, &quotas).await.unwrap();
-        let value = second.value.clone().unwrap();
-        assert_eq!(value.len(), 2);
-        assert_eq!(quotas.held(QUOTA_BYTES), 2);
-        drop(second);
-        assert_eq!(quotas.held(QUOTA_BYTES), 0);
+        let holding = read_bounded(&op, "file", &read_options(None, None), 10, &quotas)
+            .await
+            .unwrap();
+        assert_eq!(holding.value, b"0123456789");
+        drop(holding);
 
-        let end = next_reader_chunk(&reader.state, &quotas).await.unwrap();
-        assert!(end.value.is_none());
+        let ranges = server.join().unwrap();
+        assert!(
+            ranges.iter().all(Option::is_none),
+            "http reads should use one full streaming GET: {ranges:?}"
+        );
+    }
+
+    #[cfg(feature = "github")]
+    #[tokio::test]
+    async fn github_ignoring_range_streams_without_buffering_whole_body() {
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll};
+
+        use futures_core::Stream;
+        use opendal::{HttpBody, HttpTransport, HttpTransporter};
+
+        struct CountingChunks {
+            chunks: std::vec::IntoIter<Vec<u8>>,
+            polled: Arc<AtomicUsize>,
+        }
+
+        impl Stream for CountingChunks {
+            type Item = OdResult<Buffer>;
+
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                self.polled.fetch_add(1, Ordering::SeqCst);
+                Poll::Ready(self.chunks.next().map(|chunk| Ok(Buffer::from(chunk))))
+            }
+        }
+
+        struct TestTransport {
+            polled: Arc<AtomicUsize>,
+            ranges: Arc<StdMutex<Vec<Option<String>>>>,
+        }
+
+        impl HttpTransport for TestTransport {
+            async fn fetch(
+                &self,
+                req: http::Request<Buffer>,
+            ) -> OdResult<http::Response<HttpBody>> {
+                let range = req
+                    .headers()
+                    .get(http::header::RANGE)
+                    .map(|value| value.to_str().unwrap().to_owned());
+                self.ranges.lock().unwrap().push(range);
+                let chunks = b"0123456789"
+                    .iter()
+                    .map(|byte| vec![*byte])
+                    .collect::<Vec<_>>()
+                    .into_iter();
+                let body = HttpBody::new(
+                    CountingChunks {
+                        chunks,
+                        polled: self.polled.clone(),
+                    },
+                    Some(10),
+                );
+                Ok(http::Response::builder()
+                    .status(200)
+                    .header("content-length", "10")
+                    .header("content-type", "text/plain")
+                    .body(body)
+                    .unwrap())
+            }
+        }
+
+        opendal::install_default();
+        let polled = Arc::new(AtomicUsize::new(0));
+        let ranges = Arc::new(StdMutex::new(Vec::new()));
+        let op = Operator::via_iter(
+            "github",
+            [
+                ("owner".to_owned(), "owner".to_owned()),
+                ("repo".to_owned(), "repo".to_owned()),
+                ("token".to_owned(), "test-token".to_owned()),
+            ],
+        )
+        .unwrap();
+        let transport = HttpTransporter::new(TestTransport {
+            polled: polled.clone(),
+            ranges: ranges.clone(),
+        });
+        let ctx = op.base_context().with_http_transport(transport);
+        let op = op.with_context(ctx);
+        let quotas = Quotas::default();
+        let holding = read_bounded(
+            &op,
+            "file.txt",
+            &ReadOptions {
+                offset: Some(2),
+                length: Some(3),
+                ..ReadOptions::default()
+            },
+            3,
+            &quotas,
+        )
+        .await
+        .unwrap();
+        assert_eq!(holding.value, b"234");
+        drop(holding);
+        let ranges = ranges.lock().unwrap().clone();
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].as_deref(), Some("bytes=0-"));
+        assert!(
+            polled.load(Ordering::SeqCst) < 10,
+            "github range reads must consume the stream incrementally, not buffer the whole body"
+        );
     }
 }

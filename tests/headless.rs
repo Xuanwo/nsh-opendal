@@ -376,6 +376,55 @@ fn js_read_ranges_reader_overlap_and_invalid_text() {
     app.wait_for("text:ok").unwrap();
 }
 
+#[cfg(feature = "memory")]
+#[test]
+fn js_reader_preserves_snapshot_across_overwrite() {
+    let mut app = start_js(
+        r#"
+        import { mount, signal, Text, View } from "nsh";
+        import { OpenDAL } from "nsh-opendal";
+
+        const status = signal("running");
+        const decoder = new TextDecoder();
+
+        (async () => {
+          try {
+            const store = OpenDAL.open("memory");
+            const a = "A".repeat(2 * 1024 * 1024);
+            const b = "B".repeat(2 * 1024 * 1024);
+            await store.writeText("snapshot.txt", a);
+            const reader = await store.openReader("snapshot.txt");
+            const first = await reader.next();
+            if (first === null) throw new Error("expected first chunk");
+            const chunks = [decoder.decode(first)];
+            await store.writeText("snapshot.txt", b);
+            for (;;) {
+              const chunk = await reader.next();
+              if (chunk === null) break;
+              chunks.push(decoder.decode(chunk));
+            }
+            const actual = chunks.join("");
+            if (actual.length !== a.length) {
+              throw new Error("snapshot length " + actual.length + " != " + a.length);
+            }
+            if (actual !== a) {
+              throw new Error("snapshot read mixed object versions");
+            }
+            reader.dispose();
+            store.dispose();
+            status.set("ok");
+          } catch (err) {
+            status.set("err:" + (err.code ?? "") + ":" + err.message);
+          }
+        })();
+
+        mount(() => View({ children: Text({ children: () => status() }) }));
+        "#,
+    );
+
+    app.wait_for("text:ok").unwrap();
+}
+
 #[cfg(feature = "fs")]
 mod fs_service {
     use std::path::{Path, PathBuf};
