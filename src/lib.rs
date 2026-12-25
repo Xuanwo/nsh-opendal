@@ -14,29 +14,10 @@
 //!   [`register_named`] or per-engine [`NamedOperators`], or enable the
 //!   `updater` feature to serve private NSH OTA and extension updates from
 //!   OpenDAL via [`updater::UpdaterRouter`].
-//!
-//! All outbound HTTP requests issued by `OpenDAL.open(...)` or
-//! `OpenDAL.named(...)` go through a per-VM HTTP transport that enforces NSH's
-//! `capabilities.network` grants on every request and redirect hop. Named
-//! operators use the built-in per-VM NSH HTTP client by default; registrations
-//! that explicitly opt into `NamedTransport::HostSingleHop` preserve a trusted
-//! host-configured single-hop transport and wrap it with those per-VM checks.
 
-#[cfg(any(
-    feature = "s3",
-    feature = "r2",
-    feature = "oss",
-    feature = "gcs",
-    feature = "azblob",
-    feature = "gdrive"
-))]
-mod cloud;
 mod error;
-mod fs;
 mod service;
 mod storage;
-#[cfg(feature = "http-client")]
-pub mod transport;
 #[cfg(feature = "updater")]
 pub mod updater;
 
@@ -44,13 +25,12 @@ use nsh_core::prelude::*;
 
 pub use opendal;
 pub use service::{
-    NamedOperators, NamedTransport, available_services, is_service_available, named_operator,
-    register_named, register_named_with, unregister_named,
+    NamedOperators, available_services, is_service_available, named_operator, register_named,
+    unregister_named,
 };
 pub use storage::{
-    DEFAULT_MAX_LIST_ENTRIES, DEFAULT_MAX_READ_BYTES, Entry, Holding, ListOptions, OpenDAL,
-    PresignedRequest, ReadOptions, Stat, Storage, StorageCapabilities, StorageReader,
-    StorageWriter, WriteOptions,
+    Entry, ListOptions, OpenDAL, PresignedRequest, ReadOptions, Stat, Storage, StorageCapabilities,
+    StorageReader, StorageWriter, WriteOptions,
 };
 
 /// Registers `nsh-opendal`'s module and classes for TSX apps.

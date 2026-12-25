@@ -15,32 +15,26 @@ categories = ["api-bindings", "filesystem", "gui"]
 default = ["memory"]
 # In-memory storage backend; lightweight and ideal for local state or tests.
 memory = ["opendal/services-memory"]
-# Native HTTP transport that enforces NSH `capabilities.network` on every
-# request and redirect hop. Enabled automatically by HTTP-backed services.
-http-client = [
-  "dep:bytes",
-  "dep:futures-util",
-  "dep:reqwest",
-  "dep:url",
-  "opendal/executors-tokio",
-]
+# OpenDAL's built-in reqwest HTTP transport and Tokio executor. Enabled
+# automatically by HTTP-backed services.
+http-client = ["opendal/http-transport-reqwest", "opendal/executors-tokio"]
 # Private object storage transport for `nsh/updater` via
 # `nsh_core::runtime::set_updater_transport`.
 updater = ["dep:futures-util", "dep:percent-encoding", "dep:url"]
 
 # Cloud and remote services (opt-in so apps pay only for backends they use).
 s3 = ["http-client", "opendal/services-s3", "opendal/reqsign-rustcrypto"]
-r2 = ["http-client", "opendal/services-r2", "opendal/services-s3", "opendal/reqsign-rustcrypto"]
+r2 = ["http-client", "opendal/services-r2", "opendal/reqsign-rustcrypto"]
 oss = ["http-client", "opendal/services-oss", "opendal/reqsign-rustcrypto"]
-gcs = ["http-client", "opendal/services-gcs", "opendal/reqsign-rustcrypto", "dep:serde_json"]
+gcs = ["http-client", "opendal/services-gcs", "opendal/reqsign-rustcrypto"]
 azblob = ["http-client", "opendal/services-azblob", "opendal/reqsign-rustcrypto"]
 webdav = ["http-client", "opendal/services-webdav"]
 http = ["http-client", "opendal/services-http"]
-gdrive = ["http-client", "opendal/services-gdrive", "opendal/reqsign-rustcrypto", "dep:serde_json"]
+gdrive = ["http-client", "opendal/services-gdrive", "opendal/reqsign-rustcrypto"]
 dropbox = ["http-client", "opendal/services-dropbox"]
 onedrive = ["http-client", "opendal/services-onedrive"]
 github = ["http-client", "opendal/services-github"]
-# Local filesystem backend (explicitly opt-in; see README security notes).
+# Local filesystem backend.
 fs = ["opendal/services-fs"]
 
 [dependencies]
@@ -50,13 +44,9 @@ futures-core = "0.3"
 log = "0.4"
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
 
-bytes = { version = "1", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
-http = "1"
 percent-encoding = { version = "2", optional = true }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"], optional = true }
 url = { version = "2", optional = true }
-serde_json = { version = "1", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "sync", "time"] }
