@@ -30,7 +30,7 @@ updater = ["dep:futures-util", "dep:percent-encoding", "dep:url"]
 
 # Cloud and remote services (opt-in so apps pay only for backends they use).
 s3 = ["http-client", "opendal/services-s3", "opendal/reqsign-rustcrypto"]
-r2 = ["http-client", "opendal/services-r2", "opendal/reqsign-rustcrypto"]
+r2 = ["http-client", "opendal/services-r2", "opendal/services-s3", "opendal/reqsign-rustcrypto"]
 oss = ["http-client", "opendal/services-oss", "opendal/reqsign-rustcrypto"]
 gcs = ["http-client", "opendal/services-gcs", "opendal/reqsign-rustcrypto", "dep:serde_json"]
 azblob = ["http-client", "opendal/services-azblob", "opendal/reqsign-rustcrypto"]

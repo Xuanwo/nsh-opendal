@@ -19,6 +19,7 @@ use super::azure::UserDelegationEngine;
 
 #[derive(Clone, Debug)]
 pub(super) enum CloudServiceMode {
+    #[cfg(feature = "r2")]
     R2,
     #[cfg(feature = "azblob")]
     AzblobUserDelegation(Arc<UserDelegationEngine>),
@@ -38,6 +39,7 @@ impl fmt::Debug for CloudServiceLayer {
 }
 
 impl CloudServiceLayer {
+    #[cfg(feature = "r2")]
     pub(super) fn r2() -> Self {
         Self {
             mode: CloudServiceMode::R2,
@@ -85,6 +87,7 @@ impl Service for CloudService {
     fn info(&self) -> ServiceInfo {
         let info = self.inner.info();
         match &self.mode {
+            #[cfg(feature = "r2")]
             CloudServiceMode::R2 => ServiceInfo::new("r2", info.root(), info.name()),
             #[cfg(feature = "azblob")]
             CloudServiceMode::AzblobUserDelegation(_) => info,
@@ -93,6 +96,7 @@ impl Service for CloudService {
 
     fn capability(&self) -> Capability {
         match &self.mode {
+            #[cfg(feature = "r2")]
             CloudServiceMode::R2 => self.inner.capability().with_write_with_checksum(false),
             #[cfg(feature = "azblob")]
             CloudServiceMode::AzblobUserDelegation(_) => {

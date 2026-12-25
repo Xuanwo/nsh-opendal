@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 #[cfg(any(
     feature = "s3",
+    feature = "r2",
     feature = "oss",
     feature = "gcs",
     feature = "gdrive",
@@ -25,10 +26,17 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use nsh_core::element::JsError;
-#[cfg(any(feature = "s3", feature = "oss", feature = "gcs", feature = "gdrive"))]
+#[cfg(any(
+    feature = "s3",
+    feature = "r2",
+    feature = "oss",
+    feature = "gcs",
+    feature = "gdrive"
+))]
 use opendal::ErrorKind;
 #[cfg(any(
     feature = "s3",
+    feature = "r2",
     feature = "oss",
     feature = "gcs",
     feature = "gdrive",
@@ -52,6 +60,7 @@ mod layers;
 /// Its Debug output is redacted so credential chains never log inner state.
 #[cfg(any(
     feature = "s3",
+    feature = "r2",
     feature = "oss",
     feature = "gcs",
     feature = "gdrive",
@@ -61,6 +70,7 @@ pub(super) struct IsolatedProvider<P>(pub(super) P);
 
 #[cfg(any(
     feature = "s3",
+    feature = "r2",
     feature = "oss",
     feature = "gcs",
     feature = "gdrive",
@@ -74,6 +84,7 @@ impl<P> fmt::Debug for IsolatedProvider<P> {
 
 #[cfg(any(
     feature = "s3",
+    feature = "r2",
     feature = "oss",
     feature = "gcs",
     feature = "gdrive",
@@ -184,7 +195,13 @@ fn explicit_google_credential(
     Ok(StaticCredentialProvider::new(json).with_scope(scope))
 }
 
-#[cfg(any(feature = "s3", feature = "oss", feature = "gcs", feature = "gdrive"))]
+#[cfg(any(
+    feature = "s3",
+    feature = "r2",
+    feature = "oss",
+    feature = "gcs",
+    feature = "gdrive"
+))]
 fn config_invalid(message: impl Into<String>) -> JsError {
     error::from_opendal(
         opendal::Error::new(ErrorKind::ConfigInvalid, message),
@@ -978,6 +995,7 @@ mod tests {
             self.count.load(Ordering::SeqCst)
         }
 
+        #[cfg(any(feature = "s3", feature = "oss"))]
         fn urls(&self) -> Vec<String> {
             self.urls.lock().unwrap().clone()
         }
@@ -1105,7 +1123,7 @@ mod tests {
     #[test]
     fn open_r2_accepts_valid_configuration() {
         let sys = test_system();
-        for (cfg, expected_host, expected_path) in [
+        for (cfg, expected_host, expected_path, expected_root) in [
             (
                 config(&[
                     ("bucket", "example-bucket"),
@@ -1116,6 +1134,7 @@ mod tests {
                 ]),
                 "example-account.r2.cloudflarestorage.com",
                 "/example-bucket/nested/root/test.txt",
+                "/nested/root/",
             ),
             (
                 config(&[
@@ -1127,11 +1146,13 @@ mod tests {
                 ]),
                 "r2.example.invalid",
                 "/example-bucket/test.txt",
+                "/",
             ),
         ] {
             let op = open_from_js("r2", cfg, &sys).unwrap();
             assert_eq!(op.info().scheme(), "r2");
             assert_eq!(&*op.info().name(), "example-bucket");
+            assert_eq!(&*op.info().root(), expected_root);
             let capability = op.info().capability();
             assert!(capability.read());
             assert!(capability.write());
@@ -2016,6 +2037,13 @@ mod tests {
         let second =
             block_on(op.presign_read("nested/file name+.txt", std::time::Duration::from_secs(60)))
                 .unwrap();
+        let query_error = block_on(async {
+            op.presign_read_with("nested/file name+.txt", std::time::Duration::from_secs(60))
+                .override_content_disposition("attachment")
+                .await
+        })
+        .unwrap_err();
+        assert_eq!(query_error.kind(), opendal::ErrorKind::Unsupported);
 
         let requests = mock.requests();
         assert_eq!(requests.len(), 2, "unexpected requests: {requests:?}");
