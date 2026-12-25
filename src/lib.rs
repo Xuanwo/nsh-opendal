@@ -28,6 +28,7 @@
 ))]
 mod cloud;
 mod error;
+mod fs;
 mod service;
 mod storage;
 #[cfg(feature = "http-client")]

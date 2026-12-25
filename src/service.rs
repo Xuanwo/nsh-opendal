@@ -102,8 +102,9 @@ pub(crate) fn ensure_opendal_initialized() {
 ///   inline credentials or anonymous access only; host environment variables,
 ///   local credential files, metadata endpoints, and external CLI tools are
 ///   never consulted.
-/// - For `fs`, validates `root` against `capabilities.fs` (both read and write
-///   anchors) via `sys.access.authorize_file_with_paths`.
+/// - For `fs`, authorizes `root` against `capabilities.fs` (read required,
+///   write optional), rejects `atomic_write_dir`, and enforces read-only
+///   grants at the service boundary and in `Storage` mutation methods.
 /// - Attaches a per-VM [`crate::transport::NshHttpTransport`] when
 ///   `http-client` is enabled so every outbound HTTP request and redirect hop
 ///   is checked against `capabilities.network`.
@@ -138,12 +139,18 @@ pub(crate) fn open_from_js(
     }
 
     let mut cfg = config;
+    let mut read_only_fs = false;
     if scheme == "fs" {
-        validate_fs_root(&mut cfg, sys)?;
+        read_only_fs = crate::fs::validate_fs_root(&mut cfg, sys)?;
     }
 
     let op = Operator::via_iter(scheme.as_str(), cfg)
         .map_err(|err| error::from_opendal(err, "open", None))?;
+    let op = if read_only_fs {
+        op.layer(crate::fs::ReadOnlyFsLayer)
+    } else {
+        op
+    };
 
     attach_vm_transport(op, sys)
 }
@@ -164,35 +171,4 @@ pub(crate) fn attach_vm_transport(op: Operator, sys: &System) -> Result<Operator
 #[cfg(not(feature = "http-client"))]
 pub(crate) fn attach_vm_transport(op: Operator, _sys: &System) -> Result<Operator, JsError> {
     Ok(op)
-}
-
-fn validate_fs_root(cfg: &mut BTreeMap<String, String>, sys: &System) -> Result<(), JsError> {
-    let Some(raw_root) = cfg.get("root").cloned() else {
-        return Err(JsError::Type(
-            "OpenDAL.open(\"fs\"): `root` option is required".into(),
-        ));
-    };
-    let Some(data_dir) = sys.data_dir.as_deref() else {
-        return Err(JsError::access_denied(
-            "filesystem access requires a configured app data directory",
-            "fs",
-            &raw_root,
-        ));
-    };
-
-    let path = std::path::Path::new(&raw_root);
-    let resolved = sys
-        .access
-        .authorize_file_with_paths(path, data_dir, &sys.paths, false)
-        .map_err(|refusal| JsError::access_denied(refusal.to_string(), "fs", &raw_root))?;
-
-    // Check write permission too if the caller is opening an unrestricted fs
-    // operator (unless they explicitly asked for read-only via capabilities;
-    // OpenDAL `fs` operator allows writes once opened).
-    sys.access
-        .authorize_file_with_paths(path, data_dir, &sys.paths, true)
-        .map_err(|refusal| JsError::access_denied(refusal.to_string(), "fs", &raw_root))?;
-
-    cfg.insert("root".into(), resolved.to_string_lossy().into_owned());
-    Ok(())
 }
