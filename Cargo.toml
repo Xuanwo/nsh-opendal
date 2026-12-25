@@ -62,8 +62,9 @@ tokio = { version = "1", default-features = false, features = ["rt-multi-thread"
 
 [dev-dependencies]
 # Keep this on `js-core`, not `js`: `js` enables nsh-js/crypto, whose
-# quickjs-jit-stdlib needs rsa's `sha2` feature (only present in
-# 0.10.0-rc.19), while reqsign-crypto-rustcrypto 1.0.0 resolves rsa 0.10.0.
+# quickjs-jit-stdlib needs rsa's `sha2` feature, which exists in
+# 0.10.0-rc.19 but was removed in stable 0.10.0, while
+# reqsign-crypto-rustcrypto 1.0.0 resolves rsa 0.10.0.
 nsh-engine = { version = "0.11", default-features = false, features = ["js-core"] }
 nsh-testing = { version = "0.11", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

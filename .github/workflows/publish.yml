@@ -111,16 +111,17 @@ jobs:
                 echo "downloaded nsh-opendal ${VERSION} has no readable .cargo_vcs_info.json" >&2
                 exit 1
               fi
-              published_sha="$(jq -r '.git.sha1 // empty' "$workdir/vcs.json" 2>/dev/null || true)"
-              if [ -z "${published_sha}" ]; then
-                echo "published nsh-opendal ${VERSION} has no git.sha1 in .cargo_vcs_info.json" >&2
+              if ! jq -se --arg sha "$GITHUB_SHA" '
+                length == 1
+                and (.[0] | type == "object")
+                and (.[0].git | type == "object")
+                and (.[0].git.sha1 == $sha)
+                and ((.[0].git | has("dirty") | not) or (.[0].git.dirty == false))
+              ' "$workdir/vcs.json" > /dev/null; then
+                echo "published nsh-opendal ${VERSION} does not match a single clean VCS record for tagged commit ${GITHUB_SHA}" >&2
                 exit 1
               fi
-              if [ "${published_sha}" != "${GITHUB_SHA}" ]; then
-                echo "published nsh-opendal ${VERSION} is from ${published_sha}, not tagged commit ${GITHUB_SHA}" >&2
-                exit 1
-              fi
-              echo "verified nsh-opendal ${VERSION} from ${published_sha} on crates.io"
+              echo "verified nsh-opendal ${VERSION} from ${GITHUB_SHA} on crates.io"
               exit 0
             fi
             case "${status}" in

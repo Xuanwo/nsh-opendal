@@ -41,9 +41,10 @@ jobs:
           version: "0.11"
       # The TSX API does not vary by Cargo feature. Describing `memory` avoids
       # the current dependency conflict between reqsign-crypto-rustcrypto's
-      # rsa 0.10.0 and quickjs-jit-stdlib's rsa/sha2 requirement (only in
-      # rsa 0.10.0-rc.19), which the generated nsh workspace would otherwise
-      # introduce alongside the crate's all-features build.
+      # rsa 0.10.0 and quickjs-jit-stdlib's rsa/sha2 feature (present in
+      # rsa 0.10.0-rc.19, removed in stable 0.10.0), which the generated nsh
+      # workspace would otherwise introduce alongside the crate's all-features
+      # build.
       - run: nsh compat check --features memory
 
   ios:
