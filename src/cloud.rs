@@ -41,6 +41,11 @@ use opendal::{Configurator, Operator};
 
 use crate::error;
 
+#[cfg(feature = "azblob")]
+mod azure;
+#[cfg(any(feature = "r2", feature = "azblob"))]
+mod layers;
+
 /// Wraps an explicit credential provider so credential resolution cannot read
 /// host environment variables or local files, or execute external commands.
 /// The HTTP sender and crypto provider from the signing context remain intact.
@@ -52,7 +57,7 @@ use crate::error;
     feature = "gdrive",
     feature = "azblob"
 ))]
-struct IsolatedProvider<P>(P);
+pub(super) struct IsolatedProvider<P>(pub(super) P);
 
 #[cfg(any(
     feature = "s3",
@@ -246,6 +251,63 @@ pub(crate) fn open(
 }
 
 #[cfg(feature = "s3")]
+struct S3AssumeRoleProvider {
+    base_access_key_id: String,
+    base_secret_access_key: String,
+    base_session_token: Option<String>,
+    role_arn: String,
+    external_id: Option<String>,
+    role_session_name: Option<String>,
+    duration_seconds: Option<u32>,
+    tags: Option<Vec<(String, String)>>,
+    region: String,
+}
+
+#[cfg(feature = "s3")]
+impl fmt::Debug for S3AssumeRoleProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3AssumeRoleProvider")
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "s3")]
+impl ProvideCredential for S3AssumeRoleProvider {
+    type Credential = opendal::services::reqsign_aws_v4::Credential;
+
+    async fn provide_credential(&self, ctx: &Context) -> ReqsignResult<Option<Self::Credential>> {
+        use opendal::reqsign_core::Signer;
+        use opendal::services::reqsign_aws_v4::{
+            AssumeRoleCredentialProvider, RequestSigner as AwsV4Signer, StaticCredentialProvider,
+        };
+
+        let base =
+            StaticCredentialProvider::new(&self.base_access_key_id, &self.base_secret_access_key);
+        let base = match &self.base_session_token {
+            Some(token) => base.with_session_token(token),
+            None => base,
+        };
+        let sts_signer = Signer::new(ctx.clone(), base, AwsV4Signer::new("sts", &self.region));
+        let mut provider = AssumeRoleCredentialProvider::new(self.role_arn.clone(), sts_signer)
+            .with_region(self.region.clone())
+            .with_regional_sts_endpoint();
+        if let Some(external_id) = &self.external_id {
+            provider = provider.with_external_id(external_id.clone());
+        }
+        if let Some(role_session_name) = &self.role_session_name {
+            provider = provider.with_role_session_name(role_session_name.clone());
+        }
+        if let Some(duration_seconds) = self.duration_seconds {
+            provider = provider.with_duration_seconds(duration_seconds);
+        }
+        if let Some(tags) = &self.tags {
+            provider = provider.with_tags(tags.clone());
+        }
+        provider.provide_credential(ctx).await
+    }
+}
+
+#[cfg(feature = "s3")]
 #[allow(deprecated)]
 fn open_s3(cfg: &BTreeMap<String, String>) -> Result<Operator, JsError> {
     use opendal::services::S3Config;
@@ -257,12 +319,6 @@ fn open_s3(cfg: &BTreeMap<String, String>) -> Result<Operator, JsError> {
         "s3",
         "profile",
         "it reads host AWS config and credential files",
-    )?;
-    reject_option(
-        &config.role_arn,
-        "s3",
-        "role_arn",
-        "AssumeRole needs host-managed credentials",
     )?;
     for (field, value) in [
         (
@@ -303,11 +359,20 @@ fn open_s3(cfg: &BTreeMap<String, String>) -> Result<Operator, JsError> {
         })?
         .to_owned();
     config.region = Some(region);
+    let config_region = config.region.clone().expect("explicit region was set");
 
     let anonymous = config.skip_signature || config.allow_anonymous;
     let access_key_id = present(&config.access_key_id).map(str::to_owned);
     let secret_access_key = present(&config.secret_access_key).map(str::to_owned);
     let session_token = present(&config.session_token).map(str::to_owned);
+    let role_arn = present(&config.role_arn).map(str::to_owned);
+    let external_id = config.external_id.clone();
+    let role_session_name = config.role_session_name.clone();
+    let duration_seconds = config.assume_role_duration_seconds;
+    let tags = config
+        .assume_role_session_tags
+        .clone()
+        .map(|tags| tags.into_iter().collect::<Vec<_>>());
 
     let builder = config
         .into_builder()
@@ -321,14 +386,34 @@ fn open_s3(cfg: &BTreeMap<String, String>) -> Result<Operator, JsError> {
     } else {
         match (access_key_id, secret_access_key) {
             (Some(ak), Some(sk)) => {
-                let provider = StaticCredentialProvider::new(&ak, &sk);
-                let provider = match session_token {
-                    Some(token) => provider.with_session_token(&token),
-                    None => provider,
-                };
-                builder.credential_provider(IsolatedProvider(provider))
+                if let Some(role_arn) = role_arn {
+                    let provider = S3AssumeRoleProvider {
+                        base_access_key_id: ak,
+                        base_secret_access_key: sk,
+                        base_session_token: session_token,
+                        role_arn,
+                        external_id,
+                        role_session_name,
+                        duration_seconds,
+                        tags,
+                        region: config_region,
+                    };
+                    builder.credential_provider(IsolatedProvider(provider))
+                } else {
+                    let provider = StaticCredentialProvider::new(&ak, &sk);
+                    let provider = match session_token {
+                        Some(token) => provider.with_session_token(&token),
+                        None => provider,
+                    };
+                    builder.credential_provider(IsolatedProvider(provider))
+                }
             }
             (None, None) => {
+                if role_arn.is_some() {
+                    return Err(config_invalid(
+                        "OpenDAL.open(\"s3\"): `role_arn` requires explicit `access_key_id` and `secret_access_key`",
+                    ));
+                }
                 if session_token.is_some() {
                     return Err(config_invalid(
                         "OpenDAL.open(\"s3\"): `session_token` requires `access_key_id` and `secret_access_key`",
@@ -350,35 +435,145 @@ fn open_s3(cfg: &BTreeMap<String, String>) -> Result<Operator, JsError> {
 #[cfg(feature = "r2")]
 fn open_r2(cfg: &BTreeMap<String, String>) -> Result<Operator, JsError> {
     use opendal::services::R2Config;
+    use opendal::services::S3;
+    use opendal::services::reqsign_aws_v4::StaticCredentialProvider;
 
-    let config: R2Config = parse_config(cfg)?;
-    // R2 presets use their own S3-compatible credential chain. Enabling
-    // disable_config_load leaves only explicit static credentials, and the
-    // preset already disables EC2 metadata internally.
-    let builder = config.into_builder().disable_config_load();
-    Operator::new(builder).map_err(open_error)
+    let r2: R2Config = parse_config(cfg)?;
+    if r2.bucket.trim().is_empty() {
+        return Err(config_invalid(
+            "OpenDAL.open(\"r2\"): `bucket` must not be empty",
+        ));
+    }
+    for (field, value) in [
+        ("account_id", r2.account_id.as_deref()),
+        ("jurisdiction", r2.jurisdiction.as_deref()),
+        ("endpoint", r2.endpoint.as_deref()),
+        ("access_key_id", r2.access_key_id.as_deref()),
+        ("secret_access_key", r2.secret_access_key.as_deref()),
+        ("session_token", r2.session_token.as_deref()),
+    ] {
+        if value.is_some_and(|value| value.trim().is_empty()) {
+            return Err(config_invalid(format!(
+                "OpenDAL.open(\"r2\"): `{field}` must not be empty when set"
+            )));
+        }
+    }
+
+    let base_endpoint = match (r2.account_id.as_deref(), r2.endpoint.as_deref()) {
+        (Some(account_id), None) => match r2.jurisdiction.as_deref() {
+            None => format!("https://{account_id}.r2.cloudflarestorage.com"),
+            Some(jurisdiction @ ("eu" | "fedramp" | "us")) => {
+                format!("https://{account_id}.{jurisdiction}.r2.cloudflarestorage.com")
+            }
+            Some(_) => {
+                return Err(config_invalid(
+                    "OpenDAL.open(\"r2\"): `jurisdiction` must be one of eu, fedramp, or us",
+                ));
+            }
+        },
+        (None, Some(endpoint)) if r2.jurisdiction.is_none() => endpoint.to_owned(),
+        (None, Some(_)) => {
+            return Err(config_invalid(
+                "OpenDAL.open(\"r2\"): `jurisdiction` requires `account_id` and cannot be used with `endpoint`",
+            ));
+        }
+        (Some(_), Some(_)) => {
+            return Err(config_invalid(
+                "OpenDAL.open(\"r2\"): `account_id` and `endpoint` are mutually exclusive",
+            ));
+        }
+        (None, None) => {
+            return Err(config_invalid(
+                "OpenDAL.open(\"r2\"): exactly one of `account_id` and `endpoint` is required",
+            ));
+        }
+    };
+    validate_r2_endpoint(&base_endpoint)?;
+    if matches!(r2.bucket.as_str(), "." | "..") {
+        return Err(config_invalid(
+            "OpenDAL.open(\"r2\"): `bucket` cannot be a dot segment",
+        ));
+    }
+
+    let provider = match (
+        r2.access_key_id.as_deref(),
+        r2.secret_access_key.as_deref(),
+        r2.session_token.as_deref(),
+    ) {
+        (Some(ak), Some(sk), session_token) => {
+            let provider = StaticCredentialProvider::new(ak, sk);
+            let provider = match session_token {
+                Some(token) => provider.with_session_token(token),
+                None => provider,
+            };
+            IsolatedProvider(provider)
+        }
+        (None, None, None) => {
+            return Err(config_invalid(
+                "OpenDAL.open(\"r2\"): `access_key_id` and `secret_access_key` are required",
+            ));
+        }
+        _ => {
+            return Err(config_invalid(
+                "OpenDAL.open(\"r2\"): `access_key_id` and `secret_access_key` must be provided together; `session_token` requires both",
+            ));
+        }
+    };
+
+    let mut builder = S3::default()
+        .bucket(&r2.bucket)
+        .endpoint(&base_endpoint)
+        .region("auto")
+        .disable_config_load()
+        .disable_ec2_metadata()
+        .credential_provider(provider);
+    if let Some(root) = r2.root.as_deref() {
+        builder = builder.root(root);
+    }
+    let op = Operator::new(builder).map_err(open_error)?;
+    Ok(op.layer(layers::CloudServiceLayer::r2()))
+}
+
+#[cfg(feature = "r2")]
+fn validate_r2_endpoint(endpoint: &str) -> Result<(), JsError> {
+    let invalid = || {
+        config_invalid(
+            "OpenDAL.open(\"r2\"): `endpoint` must be an HTTP(S) base URL without credentials, a query, or a fragment",
+        )
+    };
+    let (_, authority_and_path) = endpoint.split_once("://").ok_or_else(invalid)?;
+    let url = url::Url::parse(endpoint).map_err(|_| invalid())?;
+    if authority_and_path.starts_with(['/', '\\'])
+        || !matches!(url.scheme(), "http" | "https")
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 #[cfg(feature = "oss")]
 #[allow(deprecated)]
 fn open_oss(cfg: &BTreeMap<String, String>) -> Result<Operator, JsError> {
     use opendal::services::OssConfig;
-    use opendal::services::reqsign_aliyun_oss::{Credential, StaticCredentialProvider};
+    use opendal::services::reqsign_aliyun_oss::{
+        AssumeRoleCredentialProvider, Credential, StaticCredentialProvider,
+    };
 
     let config: OssConfig = parse_config(cfg)?;
     for (field, value) in [
-        ("role_arn", &config.role_arn),
-        ("role_session_name", &config.role_session_name),
         ("oidc_provider_arn", &config.oidc_provider_arn),
         ("oidc_token_file", &config.oidc_token_file),
-        ("sts_endpoint", &config.sts_endpoint),
-        ("external_id", &config.external_id),
     ] {
         reject_option(
             value,
             "oss",
             field,
-            "it relies on STS/OIDC host configuration or credential files",
+            "it relies on OIDC host configuration or credential files",
         )?;
     }
 
@@ -386,6 +581,10 @@ fn open_oss(cfg: &BTreeMap<String, String>) -> Result<Operator, JsError> {
     let access_key_id = present(&config.access_key_id).map(str::to_owned);
     let access_key_secret = present(&config.access_key_secret).map(str::to_owned);
     let security_token = present(&config.security_token).map(str::to_owned);
+    let role_arn = present(&config.role_arn).map(str::to_owned);
+    let role_session_name = present(&config.role_session_name).map(str::to_owned);
+    let external_id = present(&config.external_id).map(str::to_owned);
+    let sts_endpoint = present(&config.sts_endpoint).map(str::to_owned);
 
     let builder = config.into_builder().disable_config_load();
     let builder = if anonymous {
@@ -393,14 +592,14 @@ fn open_oss(cfg: &BTreeMap<String, String>) -> Result<Operator, JsError> {
             .skip_signature()
             .credential_provider(NoCredentials::<Credential>::new())
     } else {
-        match (access_key_id, access_key_secret) {
+        let static_provider = match (access_key_id, access_key_secret) {
             (Some(ak), Some(sk)) => {
                 let provider = StaticCredentialProvider::new(&ak, &sk);
                 let provider = match security_token {
                     Some(token) => provider.with_security_token(&token),
                     None => provider,
                 };
-                builder.credential_provider(IsolatedProvider(provider))
+                Some(provider)
             }
             (None, None) => {
                 if security_token.is_some() {
@@ -408,13 +607,38 @@ fn open_oss(cfg: &BTreeMap<String, String>) -> Result<Operator, JsError> {
                         "OpenDAL.open(\"oss\"): `security_token` requires `access_key_id` and `access_key_secret`",
                     ));
                 }
-                builder.credential_provider(NoCredentials::<Credential>::new())
+                None
             }
             _ => {
                 return Err(config_invalid(
                     "OpenDAL.open(\"oss\"): `access_key_id` and `access_key_secret` must be provided together",
                 ));
             }
+        };
+
+        if let Some(role_arn) = role_arn {
+            let Some(base) = static_provider else {
+                return Err(config_invalid(
+                    "OpenDAL.open(\"oss\"): `role_arn` requires explicit `access_key_id` and `access_key_secret`",
+                ));
+            };
+            let mut provider = AssumeRoleCredentialProvider::new()
+                .with_base_provider(IsolatedProvider(base))
+                .with_role_arn(role_arn);
+            if let Some(role_session_name) = role_session_name {
+                provider = provider.with_role_session_name(role_session_name);
+            }
+            if let Some(external_id) = external_id {
+                provider = provider.with_external_id(external_id);
+            }
+            if let Some(sts_endpoint) = sts_endpoint {
+                provider = provider.with_sts_endpoint(sts_endpoint);
+            }
+            builder.credential_provider(IsolatedProvider(provider))
+        } else if let Some(provider) = static_provider {
+            builder.credential_provider(IsolatedProvider(provider))
+        } else {
+            builder.credential_provider(NoCredentials::<Credential>::new())
         }
     };
 
@@ -581,27 +805,60 @@ fn open_azblob(cfg: &BTreeMap<String, String>) -> Result<Operator, JsError> {
         .to_owned();
     let anonymous = config.skip_signature;
 
+    let client_secret_settings = match (&tenant_id, &client_id, &client_secret) {
+        (Some(tenant_id), Some(client_id), Some(client_secret)) => {
+            Some(azure::ClientSecretSettings {
+                tenant_id: tenant_id.clone(),
+                client_id: client_id.clone(),
+                client_secret: client_secret.clone(),
+                authority_host: authority_host.clone(),
+            })
+        }
+        _ => None,
+    };
+    let user_delegation_engine = if anonymous {
+        None
+    } else {
+        azure::eligible_account(
+            &config,
+            account_name.as_deref(),
+            account_key.as_deref(),
+            sas_token.is_some(),
+            client_secret_settings.is_some(),
+        )
+        .map(|account| {
+            azure::UserDelegationEngine::new(
+                account,
+                config.container.clone(),
+                opendal::raw::normalize_root(config.root.as_deref().unwrap_or("")),
+                config
+                    .endpoint
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim_end_matches('/')
+                    .to_owned(),
+                client_secret_settings
+                    .expect("eligible user delegation requires client secret settings"),
+                azure::build_sse_headers(&config),
+            )
+        })
+    };
+
     let builder = config.into_builder();
     let builder = if anonymous {
         builder
             .skip_signature()
             .credential_provider(NoCredentials::<Credential>::new())
     } else {
-        // OpenDAL 0.60 only enables user-delegation read presigning for
-        // client-secret credentials when its builder owns the default chain.
-        // Passing an isolated explicit provider keeps host fallbacks out but
-        // disables that capability; Rust named operators retain it.
         let mut providers = ProvideCredentialChain::<Credential>::new();
         let mut provider_count = 0usize;
-        if let (Some(tenant_id), Some(client_id), Some(client_secret)) =
-            (tenant_id, client_id, client_secret)
-        {
+        if let Some(settings) = client_secret_settings {
             providers = providers.push(IsolatedProvider(
                 ClientSecretCredentialProvider::new()
-                    .with_tenant_id(tenant_id)
-                    .with_client_id(client_id)
-                    .with_client_secret(client_secret)
-                    .with_authority_host(authority_host),
+                    .with_tenant_id(settings.tenant_id)
+                    .with_client_id(settings.client_id)
+                    .with_client_secret(settings.client_secret)
+                    .with_authority_host(settings.authority_host),
             ));
             provider_count += 1;
         }
@@ -624,7 +881,12 @@ fn open_azblob(cfg: &BTreeMap<String, String>) -> Result<Operator, JsError> {
         }
     };
 
-    Operator::new(builder).map_err(open_error)
+    let op = Operator::new(builder).map_err(open_error)?;
+    if let Some(engine) = user_delegation_engine {
+        Ok(op.layer(layers::CloudServiceLayer::azblob_user_delegation(engine)))
+    } else {
+        Ok(op)
+    }
 }
 
 #[cfg(feature = "azblob")]
@@ -700,11 +962,18 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
-    struct Refused(Arc<AtomicUsize>);
+    struct Refused {
+        count: Arc<AtomicUsize>,
+        urls: Arc<std::sync::Mutex<Vec<String>>>,
+    }
 
     impl Refused {
         fn count(&self) -> usize {
-            self.0.load(Ordering::SeqCst)
+            self.count.load(Ordering::SeqCst)
+        }
+
+        fn urls(&self) -> Vec<String> {
+            self.urls.lock().unwrap().clone()
         }
     }
 
@@ -712,8 +981,9 @@ mod tests {
         let refused = Refused::default();
         let counter = refused.clone();
         let mut sys = test_system();
-        sys.refuse_connections = Some(Arc::new(move |_url| {
-            counter.0.fetch_add(1, Ordering::SeqCst);
+        sys.refuse_connections = Some(Arc::new(move |url| {
+            counter.count.fetch_add(1, Ordering::SeqCst);
+            counter.urls.lock().unwrap().push(url.to_owned());
             JsError::Error("connection refused by test fixture".into())
         }));
         (sys, refused)
@@ -829,33 +1099,61 @@ mod tests {
     #[test]
     fn open_r2_accepts_valid_configuration() {
         let sys = test_system();
-        for cfg in [
-            config(&[
-                ("bucket", "example-bucket"),
-                ("account_id", "example-account"),
-                ("access_key_id", "explicit-r2-ak"),
-                ("secret_access_key", "explicit-r2-sk"),
-            ]),
-            config(&[
-                ("bucket", "example-bucket"),
-                (
-                    "endpoint",
-                    "https://example-account.r2.cloudflarestorage.com",
-                ),
-                ("access_key_id", "explicit-r2-ak"),
-                ("secret_access_key", "explicit-r2-sk"),
-            ]),
+        for (cfg, expected_host, expected_path) in [
+            (
+                config(&[
+                    ("bucket", "example-bucket"),
+                    ("root", "/nested/root/"),
+                    ("account_id", "example-account"),
+                    ("access_key_id", "explicit-r2-ak"),
+                    ("secret_access_key", "explicit-r2-sk"),
+                ]),
+                "example-account.r2.cloudflarestorage.com",
+                "/example-bucket/nested/root/test.txt",
+            ),
+            (
+                config(&[
+                    ("bucket", "example-bucket"),
+                    ("endpoint", "https://r2.example.invalid"),
+                    ("access_key_id", "explicit-r2-ak"),
+                    ("secret_access_key", "explicit-r2-sk"),
+                    ("session_token", "temporary-r2-token"),
+                ]),
+                "r2.example.invalid",
+                "/example-bucket/test.txt",
+            ),
         ] {
             let op = open_from_js("r2", cfg, &sys).unwrap();
             assert_eq!(op.info().scheme(), "r2");
+            assert_eq!(op.info().name().as_ref(), "example-bucket");
+            let capability = op.info().capability();
+            assert!(capability.read());
+            assert!(capability.write());
+            assert!(capability.presign_read());
+            assert!(!capability.write_with_checksum());
             let req =
                 block_on(op.presign_read("test.txt", std::time::Duration::from_secs(60))).unwrap();
-            assert!(
-                req.uri().to_string().contains("explicit-r2-ak"),
-                "R2 presign did not use explicit credentials: {}",
-                req.uri()
-            );
+            let uri = req.uri().to_string();
+            assert!(uri.contains(expected_host), "{uri}");
+            assert!(uri.contains(expected_path), "{uri}");
+            assert!(uri.contains("explicit-r2-ak"), "{uri}");
+            assert!(uri.contains("auto/s3/aws4_request"), "{uri}");
+            assert!(uri.contains("test.txt"), "{}", req.uri().path());
+            if expected_host == "r2.example.invalid" {
+                assert!(uri.contains("temporary-r2-token"), "{uri}");
+            }
         }
+
+        let err = open_from_js(
+            "r2",
+            config(&[
+                ("bucket", "example-bucket"),
+                ("account_id", "example-account"),
+            ]),
+            &sys,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), Some("EINVAL"));
     }
 
     #[cfg(feature = "s3")]
@@ -864,7 +1162,6 @@ mod tests {
         let sys = test_system();
         for (field, value) in [
             ("profile", "default"),
-            ("role_arn", "arn:aws:iam::123456789012:role/example"),
             ("container_credentials_relative_uri", "/credentials"),
             ("container_authorization_token_file", "/var/run/token"),
         ] {
@@ -873,14 +1170,56 @@ mod tests {
             let err = open_from_js("s3", cfg, &sys).unwrap_err();
             assert_eq!(err.code(), Some("EINVAL"), "{field}: {err:?}");
         }
+        let err = open_from_js(
+            "s3",
+            config(&[
+                ("bucket", "example-bucket"),
+                ("region", "us-west-2"),
+                ("role_arn", "arn:aws:iam::123456789012:role/example"),
+            ]),
+            &sys,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), Some("EINVAL"));
+    }
+
+    #[cfg(feature = "s3")]
+    #[test]
+    fn open_s3_preserves_explicit_static_role_arn() {
+        let (sys, refused) = refusing_system();
+        let op = open_from_js(
+            "s3",
+            config(&[
+                ("bucket", "example-bucket"),
+                ("region", "us-west-2"),
+                ("endpoint", "https://s3.example.invalid"),
+                ("access_key_id", "explicit-s3-ak"),
+                ("secret_access_key", "explicit-s3-sk"),
+                ("role_arn", "arn:aws:iam::123456789012:role/example"),
+                ("role_session_name", "session-name"),
+                ("external_id", "external-id"),
+            ]),
+            &sys,
+        )
+        .unwrap();
+        assert!(block_on(op.read("test.txt")).is_err());
+        assert_eq!(refused.count(), 1);
+        let urls = refused.urls();
+        assert!(
+            urls[0].contains("sts.us-west-2.amazonaws.com"),
+            "unexpected STS URL: {urls:?}"
+        );
     }
 
     #[cfg(feature = "oss")]
     #[test]
-    fn open_oss_rejects_assume_role_options() {
+    fn open_oss_preserves_explicit_static_role_arn_and_rejects_oidc_files() {
         let sys = test_system();
         for (field, value) in [
-            ("role_arn", "acs:ram::123456789012:role/example"),
+            (
+                "oidc_provider_arn",
+                "acs:ram::123456789012:oidc-provider/example",
+            ),
             ("oidc_token_file", "/var/run/token"),
         ] {
             let mut cfg = config(&[
@@ -891,6 +1230,41 @@ mod tests {
             let err = open_from_js("oss", cfg, &sys).unwrap_err();
             assert_eq!(err.code(), Some("EINVAL"), "{field}: {err:?}");
         }
+        let err = open_from_js(
+            "oss",
+            config(&[
+                ("bucket", "example-bucket"),
+                ("endpoint", "https://oss.example.invalid"),
+                ("role_arn", "acs:ram::123456789012:role/example"),
+            ]),
+            &sys,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), Some("EINVAL"));
+
+        let (sys, refused) = refusing_system();
+        let op = open_from_js(
+            "oss",
+            config(&[
+                ("bucket", "example-bucket"),
+                ("endpoint", "https://oss.example.invalid"),
+                ("access_key_id", "explicit-oss-ak"),
+                ("access_key_secret", "explicit-oss-sk"),
+                ("role_arn", "acs:ram::123456789012:role/example"),
+                ("role_session_name", "session-name"),
+                ("external_id", "external-id"),
+                ("sts_endpoint", "https://sts.example.invalid"),
+            ]),
+            &sys,
+        )
+        .unwrap();
+        assert!(block_on(op.read("test.txt")).is_err());
+        assert_eq!(refused.count(), 1);
+        let urls = refused.urls();
+        assert!(
+            urls[0].contains("sts.example.invalid"),
+            "unexpected STS URL: {urls:?}"
+        );
     }
 
     #[cfg(any(feature = "gcs", feature = "gdrive"))]
@@ -1454,6 +1828,7 @@ mod tests {
                 &sys,
             )
             .unwrap();
+            assert!(!op.info().capability().presign_read());
             let data = block_on(op.read("test.txt")).unwrap();
             assert_eq!(data.to_vec(), b"ok");
             let requests = server.requests();
@@ -1500,6 +1875,178 @@ mod tests {
             "Azblob presign missing signature: {}",
             req.uri()
         );
+    }
+
+    #[cfg(feature = "azblob")]
+    #[derive(Clone, Default)]
+    struct MockAzureTransport {
+        requests: Arc<std::sync::Mutex<Vec<MockAzureRequest>>>,
+    }
+
+    #[cfg(feature = "azblob")]
+    #[derive(Clone, Debug)]
+    struct MockAzureRequest {
+        method: String,
+        uri: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    #[cfg(feature = "azblob")]
+    impl MockAzureTransport {
+        fn requests(&self) -> Vec<MockAzureRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+
+        fn fetch_inner(
+            &self,
+            req: http::Request<opendal::Buffer>,
+        ) -> opendal::Result<http::Response<opendal::HttpBody>> {
+            use futures_util::stream;
+            use opendal::{Buffer, Error, ErrorKind, HttpBody};
+
+            let (parts, body) = req.into_parts();
+            let method = parts.method.as_str().to_owned();
+            let uri = parts.uri.to_string();
+            let headers = parts
+                .headers
+                .iter()
+                .filter_map(|(name, value)| {
+                    value
+                        .to_str()
+                        .ok()
+                        .map(|value| (name.as_str().to_owned(), value.to_owned()))
+                })
+                .collect();
+            self.requests.lock().unwrap().push(MockAzureRequest {
+                method: method.clone(),
+                uri: uri.clone(),
+                headers,
+                body: body.to_bytes().to_vec(),
+            });
+
+            let (content_type, body) = if method == "POST" && uri.contains("/oauth2/v2.0/token") {
+                (
+                    "application/json",
+                    r#"{"access_token":"azblob-bearer-token","expires_in":3600}"#.to_owned(),
+                )
+            } else if method == "POST" && uri.contains("comp=userdelegationkey") {
+                (
+                    "application/xml",
+                    "<UserDelegationKey><SignedOid>oid</SignedOid><SignedTid>tid</SignedTid><SignedStart>2000-01-01T00:00:00Z</SignedStart><SignedExpiry>2100-01-01T00:00:00Z</SignedExpiry><SignedService>b</SignedService><SignedVersion>2020-12-06</SignedVersion><Value>a2V5</Value></UserDelegationKey>".to_owned(),
+                )
+            } else {
+                return Err(Error::new(ErrorKind::Unexpected, "unexpected mock request"));
+            };
+            let len = body.len();
+            http::Response::builder()
+                .status(200)
+                .header("content-type", content_type)
+                .body(HttpBody::new(
+                    stream::iter([Ok(Buffer::from(body.into_bytes()))]),
+                    Some(len),
+                ))
+                .map_err(|err| Error::new(ErrorKind::Unexpected, "mock response").set_source(err))
+        }
+    }
+
+    #[cfg(feature = "azblob")]
+    impl opendal::HttpTransport for MockAzureTransport {
+        #[cfg(not(target_arch = "wasm32"))]
+        async fn fetch(
+            &self,
+            req: http::Request<opendal::Buffer>,
+        ) -> opendal::Result<http::Response<opendal::HttpBody>> {
+            self.fetch_inner(req)
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        async fn fetch(
+            &self,
+            req: http::Request<opendal::Buffer>,
+        ) -> opendal::Result<http::Response<opendal::HttpBody>> {
+            self.fetch_inner(req)
+        }
+    }
+
+    #[cfg(feature = "azblob")]
+    #[test]
+    fn js_open_azblob_client_secret_presigns_read_with_vm_transport() {
+        let sys = test_system();
+        let op = open_from_js(
+            "azblob",
+            config(&[
+                ("container", "example-container"),
+                ("root", "/folder space/"),
+                ("endpoint", "https://exampleaccount.blob.core.windows.net"),
+                ("account_name", "exampleaccount"),
+                ("tenant_id", "tenant-id"),
+                ("client_id", "client-id"),
+                ("client_secret", "dummy-client-secret"),
+                ("authority_host", "https://authority.example.invalid"),
+            ]),
+            &sys,
+        )
+        .unwrap();
+        assert!(op.info().capability().presign_read());
+        assert!(!op.info().capability().presign_stat());
+        assert!(!op.info().capability().presign_write());
+
+        let mock = MockAzureTransport::default();
+        let op = op.with_context(
+            op.base_context()
+                .with_http_transport(opendal::HttpTransporter::new(mock.clone())),
+        );
+
+        let first =
+            block_on(op.presign_read("nested/file name+.txt", std::time::Duration::from_secs(60)))
+                .unwrap();
+        let second =
+            block_on(op.presign_read("nested/file name+.txt", std::time::Duration::from_secs(60)))
+                .unwrap();
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2, "unexpected requests: {requests:?}");
+        let token_request = requests
+            .iter()
+            .find(|request| request.uri.contains("/oauth2/v2.0/token"))
+            .unwrap();
+        assert_eq!(token_request.method, "POST");
+        assert!(
+            token_request
+                .uri
+                .starts_with("https://authority.example.invalid/tenant-id/oauth2/v2.0/token")
+        );
+        let token_body = String::from_utf8_lossy(&token_request.body);
+        assert!(token_body.contains("client_id=client-id"));
+        assert!(token_body.contains("client_secret=dummy-client-secret"));
+
+        let key_request = requests
+            .iter()
+            .find(|request| request.uri.contains("comp=userdelegationkey"))
+            .unwrap();
+        assert_eq!(key_request.method, "POST");
+        assert_eq!(
+            key_request.uri,
+            "https://exampleaccount.blob.core.windows.net/?restype=service&comp=userdelegationkey"
+        );
+        assert!(key_request.headers.iter().any(|(name, value)| {
+            name == "authorization" && value == "Bearer azblob-bearer-token"
+        }));
+        assert!(String::from_utf8_lossy(&key_request.body).contains("<KeyInfo>"));
+
+        let first_uri = first.uri().to_string();
+        assert_eq!(first.method(), &http::Method::GET);
+        assert!(
+            first_uri.starts_with(
+                "https://exampleaccount.blob.core.windows.net/example-container/folder%20space/nested/file%20name%2B.txt?"
+            ),
+            "{first_uri}"
+        );
+        assert!(first_uri.contains("sr=b"), "{first_uri}");
+        assert!(first_uri.contains("sp=r"), "{first_uri}");
+        assert!(first_uri.contains("sig="), "{first_uri}");
+        assert_eq!(second.uri().to_string(), first_uri);
     }
 
     #[test]
