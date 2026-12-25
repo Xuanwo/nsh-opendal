@@ -23,6 +23,8 @@ pub const DEFAULT_MAX_LIST_ENTRIES: usize = 10_000;
 const MAX_PENDING_OPS: usize = 1024;
 /// Maximum in-flight bytes per VM across concurrent reads/writes (64 MiB).
 const MAX_IN_FLIGHT_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum JS-visible bytes copied and returned by one `StorageReader.next()`.
+const STREAM_CHUNK_BYTES: usize = 1024 * 1024;
 /// Quota bucket for pending operations.
 const QUOTA_PENDING: &str = "opendal.pending";
 /// Quota bucket for in-flight bytes.
@@ -636,9 +638,11 @@ impl Storage {
 
     /// Opens a streaming reader for `path` (reads in chunks via `next()`).
     ///
-    /// Opens one stream per reader so chunks stay on one object snapshot. An
-    /// explicit `length` returns at most that many bytes from `offset` and
-    /// ends cleanly at EOF. See `Storage.read` for the shared range options.
+    /// Uses one opened stream per reader instead of reopening the path between
+    /// chunks, so consistency against in-place mutations depends on the
+    /// backend stream. Returns at most 1 MiB per `next()`. An explicit `length`
+    /// returns at most that many bytes from `offset` and ends cleanly at EOF.
+    /// See `Storage.read` for the shared range options.
     pub fn open_reader(
         &self,
         path: String,
@@ -703,6 +707,7 @@ async fn open_reader_inner(
             path,
             inner: Mutex::new(ReaderInner {
                 stream,
+                pending: None,
                 skip,
                 remaining,
                 done,
@@ -759,6 +764,9 @@ struct ReaderState {
 
 struct ReaderInner {
     stream: Option<opendal::BufferStream>,
+    /// Zero-copy remainder of the last backend buffer, kept only while more
+    /// chunks are needed from it and released on EOF, error, close, or drop.
+    pending: Option<opendal::Buffer>,
     skip: u64,
     remaining: Option<u64>,
     done: bool,
@@ -794,10 +802,10 @@ pub struct StorageReader {
 
 #[class]
 impl StorageReader {
-    /// Reads the next chunk of bytes, or resolves with `null` at EOF or after
-    /// `close()`. Overlapping calls reject immediately with a `TypeError`.
-    /// A quota failure drops the stream and fails this reader rather than
-    /// retaining an oversized fetched chunk.
+    /// Reads the next chunk of at most 1 MiB, or resolves with `null` at EOF
+    /// or after `close()`. Overlapping calls reject immediately with a
+    /// `TypeError`. A quota failure drops the stream and fails this reader
+    /// rather than retaining an oversized fetched chunk.
     pub fn next(&self, sys: System) -> Result<Later<Holding<Option<Vec<u8>>>>, JsError> {
         let reading = self.state.start_next()?;
         let pending = take_pending(&sys)?;
@@ -818,6 +826,7 @@ impl StorageReader {
         Ok(Later::new::<JsError>(async move {
             let mut inner = state.inner.lock().await;
             inner.stream = None;
+            inner.pending = None;
             inner.skip = 0;
             inner.remaining = Some(0);
             inner.done = true;
@@ -839,29 +848,35 @@ async fn next_reader_chunk(
         if inner.done {
             return Ok(Holding::unheld(None));
         }
-        let Some(stream) = inner.stream.as_mut() else {
-            inner.done = true;
-            return Ok(Holding::unheld(None));
-        };
-        let next = next_stream_chunk(stream).await;
-        let mut buf = match next {
-            Some(Ok(buf)) => buf,
-            Some(Err(err)) if err.kind() == opendal::ErrorKind::RangeNotSatisfied => {
-                inner.stream = None;
+        let mut buf = if let Some(pending) = inner.pending.take() {
+            pending
+        } else {
+            let Some(stream) = inner.stream.as_mut() else {
                 inner.done = true;
                 return Ok(Holding::unheld(None));
-            }
-            Some(Err(err)) => {
-                let failure = error::from_opendal(err, "read", Some(&state.path));
-                inner.stream = None;
-                inner.done = true;
-                inner.failed = Some(failure.clone());
-                return Err(failure);
-            }
-            None => {
-                inner.stream = None;
-                inner.done = true;
-                return Ok(Holding::unheld(None));
+            };
+            match next_stream_chunk(stream).await {
+                Some(Ok(buf)) => buf,
+                Some(Err(err)) if err.kind() == opendal::ErrorKind::RangeNotSatisfied => {
+                    inner.stream = None;
+                    inner.pending = None;
+                    inner.done = true;
+                    return Ok(Holding::unheld(None));
+                }
+                Some(Err(err)) => {
+                    let failure = error::from_opendal(err, "read", Some(&state.path));
+                    inner.stream = None;
+                    inner.pending = None;
+                    inner.done = true;
+                    inner.failed = Some(failure.clone());
+                    return Err(failure);
+                }
+                None => {
+                    inner.stream = None;
+                    inner.pending = None;
+                    inner.done = true;
+                    return Ok(Holding::unheld(None));
+                }
             }
         };
         if buf.is_empty() {
@@ -880,39 +895,53 @@ async fn next_reader_chunk(
                 continue;
             }
         }
-        let take = match inner.remaining {
+        let take_limit = match inner.remaining {
             Some(0) => {
                 inner.stream = None;
+                inner.pending = None;
                 inner.done = true;
                 return Ok(Holding::unheld(None));
             }
-            Some(remaining) => {
-                usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len())
-            }
-            None => buf.len(),
+            Some(remaining) => usize::try_from(remaining.min(STREAM_CHUNK_BYTES as u64))
+                .unwrap_or(STREAM_CHUNK_BYTES),
+            None => STREAM_CHUNK_BYTES,
         };
+        let take = buf.len().min(take_limit);
         if take == 0 {
             inner.stream = None;
+            inner.pending = None;
             inner.done = true;
             return Ok(Holding::unheld(None));
         }
         let guard = match reserve_quota(quotas, take) {
             Ok(guard) => guard,
             Err(err) => {
-                // Do not retain an oversized fetched chunk after a quota error.
+                // Do not retain an oversized fetched buffer after a quota error.
                 inner.stream = None;
+                inner.pending = None;
                 inner.done = true;
                 inner.failed = Some(err.clone());
                 return Err(err);
             }
         };
-        let bytes = buf.slice(..take).to_vec();
+        let mut bytes = Vec::new();
+        copy_buffer_prefix(&buf, take, &mut bytes);
+        let mut done = false;
         if let Some(remaining) = inner.remaining.as_mut() {
             *remaining -= take as u64;
             if *remaining == 0 {
-                inner.stream = None;
-                inner.done = true;
+                done = true;
             }
+        }
+        if !done && take < buf.len() {
+            // Keep a zero-copy cursor into the backend snapshot for the next
+            // bounded JS chunk instead of copying the whole remainder.
+            inner.pending = Some(buf.slice(take..));
+        }
+        if done {
+            inner.done = true;
+            inner.stream = None;
+            inner.pending = None;
         }
         return Ok(Holding::new(Some(bytes), vec![guard]));
     }
@@ -1238,6 +1267,20 @@ async fn read_bounded(
     Ok(Holding::new(bytes, held))
 }
 
+fn copy_buffer_prefix(buf: &opendal::Buffer, take: usize, out: &mut Vec<u8>) {
+    out.reserve(take);
+    let mut remaining = take;
+    for part in buf.clone() {
+        if remaining == 0 {
+            break;
+        }
+        let n = part.len().min(remaining);
+        out.extend_from_slice(&part[..n]);
+        remaining -= n;
+    }
+    debug_assert_eq!(remaining, 0);
+}
+
 fn append_stream_slice(
     bytes: &mut Vec<u8>,
     held: &mut Vec<Held>,
@@ -1250,12 +1293,18 @@ fn append_stream_slice(
     }
     // Reserve quota for the JS-visible slice before copying it. Backend
     // read-ahead beyond `take` stays in the transient Buffer and is dropped
-    // here; no pending slice is retained across calls.
-    let slice = buf.slice(..take);
-    let guard = reserve_quota(quotas, take)?;
-    let piece = slice.to_bytes();
-    bytes.extend_from_slice(&piece[..]);
-    held.push(guard);
+    // here; no pending slice is retained across calls. Coalesce reservations
+    // synchronously on the VM-local quotas so fragmented provider buffers do
+    // not create unbounded guard objects.
+    let mut total = take;
+    for existing in held.drain(..) {
+        total = total
+            .checked_add(existing.amount())
+            .ok_or_else(quota_exceeded_bytes)?;
+        drop(existing);
+    }
+    held.push(reserve_quota(quotas, total)?);
+    copy_buffer_prefix(buf, take, bytes);
     Ok(())
 }
 
@@ -2583,17 +2632,111 @@ mod tests {
             .unwrap();
 
         let first = next_reader_chunk(&reader.state, &quotas).await.unwrap();
-        let mut actual = first.value.clone().unwrap();
+        let first_bytes = first.value.clone().unwrap();
+        assert!(!first_bytes.is_empty());
+        assert!(
+            first_bytes.len() < old.len(),
+            "first JS chunk must be strictly shorter than the object"
+        );
         drop(first);
+        assert_eq!(quotas.held(QUOTA_BYTES), 0);
         op.write("obj", new).await.unwrap();
+
+        let mut actual = first_bytes;
+        let mut subsequent_nonempty = 0usize;
         loop {
-            let chunk = next_reader_chunk(&reader.state, &quotas).await.unwrap();
-            let Some(bytes) = chunk.value else {
+            let holding = next_reader_chunk(&reader.state, &quotas).await.unwrap();
+            let Some(bytes) = holding.value.clone() else {
+                drop(holding);
                 break;
             };
+            if !bytes.is_empty() {
+                subsequent_nonempty += 1;
+            }
             actual.extend_from_slice(&bytes);
+            drop(holding);
+            assert_eq!(quotas.held(QUOTA_BYTES), 0);
         }
+        assert!(
+            subsequent_nonempty > 0,
+            "a nonempty chunk must still come from the old object after overwrite"
+        );
         assert_eq!(actual, old);
+    }
+
+    #[tokio::test]
+    async fn reader_streams_object_larger_than_quota_in_bounded_chunks() {
+        let op = memory_operator().await;
+        let total_len = MAX_IN_FLIGHT_BYTES + STREAM_CHUNK_BYTES;
+        op.write("large", vec![b'L'; total_len]).await.unwrap();
+        let quotas = Quotas::default();
+        let reader = open_reader_inner(&op, "large".into(), ReadOptions::default())
+            .await
+            .unwrap();
+
+        let mut total = 0usize;
+        let mut chunks = 0usize;
+        loop {
+            let Holding {
+                value,
+                _held,
+                _reading,
+            } = next_reader_chunk(&reader.state, &quotas).await.unwrap();
+            let Some(bytes) = value else {
+                drop(_held);
+                drop(_reading);
+                break;
+            };
+            assert!(!bytes.is_empty());
+            assert!(bytes.len() <= STREAM_CHUNK_BYTES);
+            assert!(bytes.iter().all(|byte| *byte == b'L'));
+            assert_eq!(_held.len(), 1);
+            assert_eq!(quotas.held(QUOTA_BYTES), bytes.len());
+            total += bytes.len();
+            chunks += 1;
+            drop(bytes);
+            drop(_held);
+            drop(_reading);
+            assert_eq!(quotas.held(QUOTA_BYTES), 0);
+        }
+        assert_eq!(total, total_len);
+        assert_eq!(chunks, 65);
+        let inner = reader.state.inner.lock().await;
+        assert!(inner.pending.is_none());
+        assert!(inner.stream.is_none());
+    }
+
+    #[tokio::test]
+    async fn fragmented_stream_coalesces_quota_guards() {
+        let (op, _state) = recording_operator_chunked(vec![b'F'; 1024], 1);
+        let quotas = Quotas::default();
+        let holding = read_bounded(&op, "obj", &read_options(None, None), 1024, &quotas)
+            .await
+            .unwrap();
+        assert_eq!(holding.value.len(), 1024);
+        assert_eq!(holding._held.len(), 1);
+        assert_eq!(quotas.held(QUOTA_BYTES), 1024);
+        drop(holding);
+        assert_eq!(quotas.held(QUOTA_BYTES), 0);
+
+        let mut bytes = Vec::new();
+        let mut held = Vec::new();
+        let quotas = Quotas::default();
+        for chunk in *b"fghi" {
+            append_stream_slice(
+                &mut bytes,
+                &mut held,
+                &quotas,
+                &Buffer::from(vec![chunk]),
+                1,
+            )
+            .unwrap();
+            assert_eq!(held.len(), 1);
+            assert_eq!(quotas.held(QUOTA_BYTES), bytes.len());
+        }
+        assert_eq!(bytes, b"fghi");
+        drop(held);
+        assert_eq!(quotas.held(QUOTA_BYTES), 0);
     }
 
     #[tokio::test]

@@ -396,12 +396,20 @@ fn js_reader_preserves_snapshot_across_overwrite() {
             const reader = await store.openReader("snapshot.txt");
             const first = await reader.next();
             if (first === null) throw new Error("expected first chunk");
+            if (first.length === 0 || first.length >= a.length) {
+              throw new Error("expected bounded first chunk, got " + first.length + " of " + a.length);
+            }
             const chunks = [decoder.decode(first)];
             await store.writeText("snapshot.txt", b);
+            let later = 0;
             for (;;) {
               const chunk = await reader.next();
               if (chunk === null) break;
+              if (chunk.length > 0) later += 1;
               chunks.push(decoder.decode(chunk));
+            }
+            if (later === 0) {
+              throw new Error("expected a nonempty chunk after overwrite");
             }
             const actual = chunks.join("");
             if (actual.length !== a.length) {
