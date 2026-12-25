@@ -191,6 +191,7 @@ where
         self
     }
 
+    #[cfg(feature = "azblob")]
     fn push_front(mut self, provider: impl ProvideCredential<Credential = C> + 'static) -> Self {
         self.providers.insert(0, Box::new(provider));
         self
@@ -1088,6 +1089,7 @@ mod tests {
         (sys, refused)
     }
 
+    #[cfg(any(feature = "azblob", feature = "oss"))]
     fn vm_denial_fixture() -> JsError {
         JsError::Error("vm network capability denied".into())
             .with_code("ERR_TEST_VM_DENIED")
@@ -1559,6 +1561,7 @@ mod tests {
     struct RecordedRequest {
         method: String,
         target: String,
+        #[allow(dead_code)]
         headers: Vec<(String, String)>,
         #[allow(dead_code)]
         body: Vec<u8>,
@@ -1572,6 +1575,7 @@ mod tests {
         feature = "azblob"
     ))]
     impl RecordedRequest {
+        #[allow(dead_code)]
         fn header(&self, name: &str) -> Option<&str> {
             self.headers
                 .iter()
