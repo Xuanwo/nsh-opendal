@@ -97,7 +97,7 @@ impl UpdaterRouter {
     /// Resolves `url` to the matching `(Operator, object_key)`, rejecting any
     /// unconfigured origin, prefix, empty or unsafe decoded path segment.
     pub fn resolve(&self, url: &str) -> Result<(Operator, String), String> {
-        let parsed = Url::parse(url).map_err(|e| format!("invalid update URL `{url}`: {e}"))?;
+        let parsed = Url::parse(url).map_err(|e| format!("invalid update URL: {e}"))?;
         let origin = parsed.origin().ascii_serialization();
         let path = parsed.path();
 
@@ -108,10 +108,9 @@ impl UpdaterRouter {
             let Some(rest) = path.strip_prefix(&route.url_prefix) else {
                 continue;
             };
-            let decoded = decode_path_segments(rest).map_err(|reason| {
-                log::warn!("forbidden update path `{url}`: {reason}");
-                "HTTP 403".to_owned()
-            })?;
+            let Some(decoded) = decode_path_segments(rest) else {
+                return Err("HTTP 403".to_owned());
+            };
             let key = if route.key_prefix.is_empty() {
                 decoded
             } else if route.key_prefix.ends_with('/') {
@@ -122,7 +121,6 @@ impl UpdaterRouter {
             return Ok((route.operator.clone(), key));
         }
 
-        log::warn!("forbidden update URL `{url}`: no OpenDAL updater route matches");
         Err("HTTP 403".to_owned())
     }
 
@@ -153,29 +151,27 @@ pub fn install_updater_transport(router: UpdaterRouter) {
 /// Decodes each URL path segment exactly once before building the OpenDAL
 /// object key, rejecting empty segments and decoded path traversal or
 /// separator characters.
-fn decode_path_segments(rest: &str) -> Result<String, &'static str> {
+fn decode_path_segments(rest: &str) -> Option<String> {
     let mut decoded = String::with_capacity(rest.len());
     for raw in rest.split('/') {
         if raw.is_empty() {
-            return Err("empty path segment");
+            return None;
         }
-        let segment = percent_decode_str(raw)
-            .decode_utf8()
-            .map_err(|_| "path segment is not valid UTF-8")?;
+        let segment = percent_decode_str(raw).decode_utf8().ok()?;
         if segment.is_empty()
             || segment == "."
             || segment == ".."
             || segment.contains('/')
             || segment.contains('\\')
         {
-            return Err("unsafe path segment");
+            return None;
         }
         if !decoded.is_empty() {
             decoded.push('/');
         }
         decoded.push_str(&segment);
     }
-    Ok(decoded)
+    Some(decoded)
 }
 
 fn shared_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
@@ -204,7 +200,6 @@ async fn stream_object(
         .map_err(|err| format_updater_error(err, key))?;
 
     if !meta.is_file() {
-        log::debug!("update object `{key}` is not a file");
         return Err("HTTP 404".to_owned());
     }
 
@@ -259,14 +254,8 @@ async fn stream_object(
 /// NSH's `is_transient` retry classifier so 403/404 are not retried 5 times.
 fn format_updater_error(err: opendal::Error, key: &str) -> String {
     match err.kind() {
-        ErrorKind::NotFound => {
-            log::debug!("update object `{key}` not found: {err}");
-            "HTTP 404".to_owned()
-        }
-        ErrorKind::PermissionDenied => {
-            log::warn!("permission denied reading update object `{key}`: {err}");
-            "HTTP 403".to_owned()
-        }
+        ErrorKind::NotFound => "HTTP 404".to_owned(),
+        ErrorKind::PermissionDenied => "HTTP 403".to_owned(),
         _ => format!("failed to fetch update object `{key}`: {err}"),
     }
 }
@@ -275,14 +264,8 @@ fn format_updater_error(err: opendal::Error, key: &str) -> String {
 /// permanent status strings as [`format_updater_error`].
 fn format_updater_io_error(err: std::io::Error, key: &str) -> String {
     match err.kind() {
-        std::io::ErrorKind::NotFound => {
-            log::debug!("update object `{key}` not found while reading: {err}");
-            "HTTP 404".to_owned()
-        }
-        std::io::ErrorKind::PermissionDenied => {
-            log::warn!("permission denied reading update object `{key}`: {err}");
-            "HTTP 403".to_owned()
-        }
+        std::io::ErrorKind::NotFound => "HTTP 404".to_owned(),
+        std::io::ErrorKind::PermissionDenied => "HTTP 403".to_owned(),
         _ => format!("failed reading update stream `{key}`: {err}"),
     }
 }
@@ -401,6 +384,19 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err, "HTTP 404");
+    }
+
+    #[test]
+    fn invalid_url_diagnostic_omits_raw_url() {
+        let op = mem_op();
+        let router = UpdaterRouter::new()
+            .route("https://updates.example.com/pkg/", op, "releases/")
+            .unwrap();
+
+        let err = resolve_error(&router, "not a url?token=secret-signature");
+        assert!(err.starts_with("invalid update URL:"), "{err}");
+        assert!(!err.contains("token"), "{err}");
+        assert!(!err.contains("not a url"), "{err}");
     }
 
     #[test]
