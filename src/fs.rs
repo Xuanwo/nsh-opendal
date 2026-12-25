@@ -58,12 +58,7 @@ pub(crate) fn validate_fs_root(
         .access
         .authorize_file_with_paths(path, data_dir, &sys.paths, false)
         .map_err(|refusal| JsError::access_denied(refusal.to_string(), "fs", &raw_root))?;
-    let root = resolved.to_str().ok_or_else(|| {
-        JsError::Error("OpenDAL.open(\"fs\"): resolved `root` contains non-UTF-8 components".into())
-            .with_code("EINVAL")
-            .with("syscall", "open")
-            .with("path", raw_root.as_str())
-    })?;
+    let root = checked_root(&resolved, &raw_root)?;
     let read_only = sys
         .access
         .authorize_file_with_paths(path, data_dir, &sys.paths, true)
@@ -87,6 +82,15 @@ pub(crate) fn validate_fs_root(
 
     cfg.insert("root".into(), root.to_owned());
     Ok(read_only)
+}
+
+fn checked_root<'a>(resolved: &'a Path, raw_root: &str) -> Result<&'a str, JsError> {
+    resolved.to_str().ok_or_else(|| {
+        JsError::Error("OpenDAL.open(\"fs\"): resolved `root` contains non-UTF-8 components".into())
+            .with_code("EINVAL")
+            .with("syscall", "open")
+            .with("path", raw_root)
+    })
 }
 
 /// Enforces a read-only filesystem grant for JS-opened fs operators.
@@ -346,5 +350,25 @@ mod tests {
                 ErrorKind::PermissionDenied
             );
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod root_tests {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::path::{Path, PathBuf};
+
+    use super::checked_root;
+
+    #[test]
+    fn checked_root_rejects_non_utf8_paths() {
+        let path = PathBuf::from(OsString::from_vec(b"/tmp/host-\xff".to_vec()));
+        let err = checked_root(&path, "${dataDir}").unwrap_err();
+        assert_eq!(err.code(), Some("EINVAL"));
+        assert_eq!(
+            checked_root(Path::new("/tmp/host"), "${dataDir}").unwrap(),
+            "/tmp/host"
+        );
     }
 }

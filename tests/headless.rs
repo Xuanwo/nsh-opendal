@@ -563,7 +563,9 @@ mod fs_service {
         assert_eq!(std::fs::read_to_string(&root).unwrap(), "not a directory");
     }
 
-    #[cfg(unix)]
+    // Apple filesystems reject non-UTF-8 filenames with EILSEQ, so this fixture
+    // needs a Unix filesystem that can create them.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
     #[test]
     fn js_fs_rejects_non_utf8_host_root_without_creating_lossy_directory() {
         use std::ffi::OsString;
