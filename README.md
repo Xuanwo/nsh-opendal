@@ -35,7 +35,7 @@ Only the services you enable are compiled into your app:
 nsh add nsh-opendal --features s3
 ```
 
-Or from GitHub before the first crates.io release:
+Or directly from GitHub:
 
 ```sh
 nsh add github:Xuanwo/nsh-opendal --features s3
