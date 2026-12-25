@@ -27,6 +27,12 @@ use crate::error;
 /// is fail-closed rather than a way to make an auto-following transport safe.
 /// Only opt in when the host transport is trusted to satisfy this single-hop
 /// contract.
+///
+/// In builds without the `http-client` feature (even if OpenDAL services gain
+/// HTTP features through dependency feature unification), JS `OpenDAL.named`
+/// resolution installs a denying HTTP transport instead of passing through a
+/// host transport. Local services remain usable and the Rust host's stored
+/// operator is not modified.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NamedTransport {
     /// Use the built-in per-VM NSH HTTP client (default).
@@ -263,6 +269,52 @@ pub(crate) fn open_from_js(
     attach_vm_transport(op, sys)
 }
 
+#[cfg(not(feature = "http-client"))]
+#[derive(Debug, Clone, Copy)]
+struct DenyHttpTransport;
+
+#[cfg(not(feature = "http-client"))]
+impl opendal::HttpTransport for DenyHttpTransport {
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn fetch(
+        &self,
+        req: http::Request<opendal::Buffer>,
+    ) -> opendal::Result<http::Response<opendal::HttpBody>> {
+        Err(deny_js_http(req))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn fetch(
+        &self,
+        req: http::Request<opendal::Buffer>,
+    ) -> opendal::Result<http::Response<opendal::HttpBody>> {
+        Err(deny_js_http(req))
+    }
+}
+
+#[cfg(not(feature = "http-client"))]
+fn deny_js_http(req: http::Request<opendal::Buffer>) -> opendal::Error {
+    let method = req.method().as_str();
+    let resource = opendal::HttpUri::new(req.uri().to_string())
+        .redacted_uri()
+        .to_owned();
+    let message = format!(
+        "network request `{method} {resource}` is denied because this build does not include the NSH HTTP transport"
+    );
+    opendal::Error::new(opendal::ErrorKind::PermissionDenied, message.clone())
+        .with_context("method", method)
+        .with_context("url", &resource)
+        .set_source(crate::error::TransportError::NetworkDenied { message, resource })
+}
+
+#[cfg(not(feature = "http-client"))]
+fn attach_denied_transport(op: Operator) -> Operator {
+    let ctx = op
+        .base_context()
+        .with_http_transport(opendal::HttpTransporter::new(DenyHttpTransport));
+    op.with_context(ctx)
+}
+
 /// Attaches the built-in per-VM capability-checked HTTP transport when
 /// `http-client` is enabled. Used for operators opened from JS configuration
 /// and for default named registrations; the operator's existing base HTTP
@@ -280,7 +332,7 @@ pub(crate) fn attach_vm_transport(op: Operator, sys: &System) -> Result<Operator
 
 #[cfg(not(feature = "http-client"))]
 pub(crate) fn attach_vm_transport(op: Operator, _sys: &System) -> Result<Operator, JsError> {
-    Ok(op)
+    Ok(attach_denied_transport(op))
 }
 
 /// Wraps the operator's existing host-configured HTTP transport as the
@@ -301,7 +353,7 @@ pub(crate) fn attach_host_transport(op: Operator, sys: &System) -> Result<Operat
 
 #[cfg(not(feature = "http-client"))]
 pub(crate) fn attach_host_transport(op: Operator, _sys: &System) -> Result<Operator, JsError> {
-    Ok(op)
+    Ok(attach_denied_transport(op))
 }
 
 fn validate_fs_root(cfg: &mut BTreeMap<String, String>, sys: &System) -> Result<(), JsError> {
@@ -516,5 +568,131 @@ mod tests {
         assert_eq!(resp.into_body().to_vec(), b"ok");
         assert!(global_called.load(Ordering::SeqCst));
         assert!(unregister_named("global-host").is_some());
+    }
+}
+
+#[cfg(all(test, feature = "memory", not(feature = "http-client")))]
+mod no_http_client_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use http::{Request, Response};
+    use nsh_core::access::Access;
+    use nsh_core::element::EngineContext;
+    use opendal::{Buffer, Error, ErrorKind, HttpBody, HttpTransport, HttpTransporter};
+
+    use crate::storage::OpenDAL;
+
+    struct DummyTransport {
+        called: Arc<AtomicBool>,
+    }
+
+    impl DummyTransport {
+        fn record(&self) -> opendal::Result<Response<HttpBody>> {
+            self.called.store(true, Ordering::SeqCst);
+            Err(Error::new(ErrorKind::Unexpected, "dummy transport reached"))
+        }
+    }
+
+    impl HttpTransport for DummyTransport {
+        #[cfg(not(target_arch = "wasm32"))]
+        async fn fetch(&self, _req: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
+            self.record()
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        async fn fetch(&self, _req: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
+            self.record()
+        }
+    }
+
+    fn memory_operator_with_dummy(called: &Arc<AtomicBool>) -> Operator {
+        ensure_opendal_initialized();
+        let op = Operator::via_iter("memory", std::iter::empty::<(String, String)>()).unwrap();
+        let host = HttpTransporter::new(DummyTransport {
+            called: called.clone(),
+        });
+        let base_ctx = op.base_context().with_http_transport(host);
+        op.with_context(base_ctx)
+    }
+
+    #[tokio::test]
+    async fn feature_off_js_named_denies_http_and_keeps_local_and_rust_operator() {
+        for (name, scoped, transport) in [
+            ("off-global", false, NamedTransport::BuiltIn),
+            ("off-scoped", true, NamedTransport::BuiltIn),
+            ("off-host", false, NamedTransport::HostSingleHop),
+        ] {
+            let dummy_called = Arc::new(AtomicBool::new(false));
+            let operator = memory_operator_with_dummy(&dummy_called);
+            let scope = NamedOperators::new();
+            if scoped {
+                scope.register_with(name, operator, transport);
+            } else {
+                register_named_with(name, operator, transport);
+            }
+            let _guard = scoped.then(|| EngineContext::default().with(scope.clone()).enter());
+
+            let mut sys = System::default();
+            sys.access = Arc::new(Access::all());
+            let storage = OpenDAL::named(name.into(), sys).unwrap();
+            let req = Request::get("https://blob.example.com/object?sv=2024&sig=dummy-off-secret")
+                .body(Buffer::new())
+                .unwrap();
+            let err = storage
+                .operator()
+                .base_context()
+                .http_transport()
+                .send(req)
+                .await
+                .unwrap_err();
+            let denied = crate::error::from_opendal(err, "read", Some("key"));
+
+            assert_eq!(denied.code(), Some("ERR_ACCESS_DENIED"));
+            match &denied {
+                JsError::Fields(fields) => {
+                    assert_eq!(
+                        fields.field("permission").and_then(|v| v.as_str()),
+                        Some("network")
+                    );
+                    let resource = fields.field("resource").and_then(|v| v.as_str()).unwrap();
+                    assert!(resource.contains("blob.example.com/object"));
+                    assert!(resource.contains("sig=[REDACTED]"));
+                    assert!(!resource.contains("dummy-off-secret"));
+                }
+                other => panic!("expected Fields, got {other:?}"),
+            }
+            assert!(!dummy_called.load(Ordering::SeqCst));
+
+            storage
+                .operator()
+                .write("value.txt", "local")
+                .await
+                .unwrap();
+            let value = storage.operator().read("value.txt").await.unwrap();
+            assert_eq!(value.to_vec(), b"local");
+
+            let rust_operator = if scoped {
+                scope.get(name).unwrap()
+            } else {
+                named_operator(name).unwrap()
+            };
+            let req = Request::get("https://blob.example.com/key")
+                .body(Buffer::new())
+                .unwrap();
+            let err = rust_operator
+                .base_context()
+                .http_transport()
+                .send(req)
+                .await
+                .unwrap_err();
+            assert!(dummy_called.load(Ordering::SeqCst));
+            assert!(err.to_string().contains("dummy transport reached"));
+
+            drop(_guard);
+            if !scoped {
+                assert!(unregister_named(name).is_some());
+            }
+        }
     }
 }

@@ -20,7 +20,6 @@ memory = ["opendal/services-memory"]
 http-client = [
   "dep:bytes",
   "dep:futures-util",
-  "dep:http",
   "dep:reqwest",
   "dep:url",
   "opendal/executors-tokio",
@@ -53,7 +52,7 @@ tokio = { version = "1", default-features = false, features = ["rt", "sync", "ti
 
 bytes = { version = "1", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
-http = { version = "1", optional = true }
+http = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"], optional = true }
 url = { version = "2", optional = true }
 

@@ -4,9 +4,10 @@
 //! [`nsh_core::access::Access`] and optional [`RefuseConnections`] callback
 //! before reaching the network. Redirects are followed manually (up to 20
 //! hops). `https` to non-`https` downgrades are refused; cross-origin hops
-//! strip all sensitive headers (preserved via [`HeaderValue::is_sensitive`])
-//! and `Host`; method downgrades from `POST` or `303` to `GET` strip entity
-//! headers and the body.
+//! strip `Host` and all sensitive headers (values marked sensitive via
+//! [`HeaderValue::is_sensitive`] plus standard cloud credential headers such as
+//! provider security tokens); method downgrades from `POST` or `303` to `GET`
+//! strip entity headers and the body.
 //!
 //! # Shared client and connection pool
 //!
@@ -199,10 +200,15 @@ impl NshHttpTransport {
             .into_owned();
 
         if let Some(refuse) = &self.refuse_connections {
-            let error = refuse(&checked);
+            // RefuseConnections is an error-only callback whose real NSH
+            // implementation echoes its target in the rejection message. Give
+            // it the redacted diagnostic URL; `checked` above/below remains the
+            // raw URL used for actual authorization and dispatch.
+            let diagnostic = redacted_url(&checked);
+            let error = refuse(&diagnostic);
             let message = error.message().to_owned();
             return Err(Error::new(ErrorKind::PermissionDenied, message)
-                .with_context("url", redacted_url(&checked))
+                .with_context("url", &diagnostic)
                 .set_source(TransportError::ConnectionRefused { error }));
         }
 
@@ -436,7 +442,22 @@ pub(crate) fn resolve_redirect(current_url: &str, location: &str) -> Result<Stri
 fn is_sensitive_header_name(name: &http::HeaderName) -> bool {
     matches!(
         name.as_str(),
-        "authorization" | "proxy-authorization" | "cookie" | "cookie2"
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "cookie2"
+            | "x-amz-security-token"
+            | "x-oss-security-token"
+            | "x-cos-security-token"
+            | "x-obs-security-token"
+            | "x-tos-security-token"
+            | "x-security-token"
+            | "x-amz-s3session-token"
+            | "x-amz-server-side-encryption-customer-key"
+            | "x-amz-copy-source-server-side-encryption-customer-key"
+            | "x-oss-server-side-encryption-key-id"
+            | "x-ms-encryption-key"
+            | "x-goog-encryption-key"
     )
 }
 
@@ -509,6 +530,18 @@ mod tests {
     use nsh_core::access::{Capabilities, HostPattern};
     use nsh_core::element::JsError;
     use opendal::raw::{Operation, ServiceOperation};
+
+    const CLOUD_CREDENTIAL_HEADERS: &[&str] = &[
+        "x-amz-security-token",
+        "x-oss-security-token",
+        "x-cos-security-token",
+        "x-obs-security-token",
+        "x-tos-security-token",
+        "x-security-token",
+        "x-oss-server-side-encryption-key-id",
+        "x-ms-encryption-key",
+        "x-goog-encryption-key",
+    ];
 
     #[derive(Clone, Debug)]
     struct SeenRequest {
@@ -657,6 +690,29 @@ mod tests {
     }
 
     #[test]
+    fn refuse_connections_echoes_redacted_target_and_preserves_error() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_callback = seen.clone();
+        let refuse: RefuseConnections = Arc::new(move |target: &str| {
+            seen_callback.lock().unwrap().push(target.to_owned());
+            JsError::Error(format!("{target}: refused")).with_code("ERR_TEST_REFUSED")
+        });
+        let transport =
+            NshHttpTransport::new(access_for(&["s3.example.com"]), Some(refuse)).unwrap();
+        let signed = "https://s3.example.com/bucket/key?sv=2024&sig=dummy-callback-secret";
+        let err = transport.authorize("GET", signed).unwrap_err();
+        let recovered = crate::error::from_opendal(err, "read", Some("key"));
+
+        let redacted_target = "https://s3.example.com/bucket/key?sv=2024&sig=[REDACTED]";
+        assert_eq!(seen.lock().unwrap().as_slice(), [redacted_target]);
+        assert_eq!(
+            recovered,
+            JsError::Error(format!("{redacted_target}: refused")).with_code("ERR_TEST_REFUSED")
+        );
+        assert!(!recovered.message().contains("dummy-callback-secret"));
+    }
+
+    #[test]
     fn resolve_redirect_refuses_https_downgrade() {
         let ok = resolve_redirect("https://a.example.com/x", "/y").unwrap();
         assert_eq!(ok, "https://a.example.com/y");
@@ -759,6 +815,12 @@ mod tests {
             http::HeaderName::from_static("content-md5"),
             "dummy-md5".parse().unwrap(),
         );
+        for &name in CLOUD_CREDENTIAL_HEADERS {
+            headers.insert(
+                http::HeaderName::from_static(name),
+                "dummy-cloud-credential".parse().unwrap(),
+            );
+        }
         headers.append(
             http::HeaderName::from_static("x-custom"),
             "keep-1".parse().unwrap(),
@@ -825,6 +887,9 @@ mod tests {
                 .is_none()
         );
         assert!(second.headers.get("content-md5").is_none());
+        for &name in CLOUD_CREDENTIAL_HEADERS {
+            assert!(second.headers.get(name).is_none(), "leaked {name}");
+        }
         let kept: Vec<_> = second
             .headers
             .get_all("x-custom")
@@ -863,6 +928,8 @@ mod tests {
         req.headers_mut()
             .insert(HOST, "a.example.com".parse().unwrap());
         req.headers_mut().insert("x-api-key", api_key);
+        req.headers_mut()
+            .insert("x-oss-security-token", "dummy-oss-token".parse().unwrap());
 
         HttpTransporter::new(transport).send(req).await.unwrap();
 
@@ -885,6 +952,13 @@ mod tests {
         assert_eq!(
             seen[1].headers.get(HOST).and_then(|v| v.to_str().ok()),
             Some("a.example.com")
+        );
+        assert_eq!(
+            seen[1]
+                .headers
+                .get("x-oss-security-token")
+                .and_then(|v| v.to_str().ok()),
+            Some("dummy-oss-token")
         );
     }
 

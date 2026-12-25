@@ -81,8 +81,10 @@ impl OpenDAL {
     /// operator's base context. Registrations explicitly opting into
     /// `NamedTransport::HostSingleHop` preserve their trusted host-configured
     /// HTTP transport (proxy, mTLS, or custom) and wrap it with this VM's
-    /// per-hop `capabilities.network` checks. Rejects with `ENOENT` if no
-    /// operator is registered under `name` in the applicable scope.
+    /// per-hop `capabilities.network` checks. In builds without `http-client`,
+    /// JS named HTTP requests are denied while local services and the stored
+    /// Rust host operator remain usable. Rejects with `ENOENT` if no operator
+    /// is registered under `name` in the applicable scope.
     pub fn named(name: String, sys: System) -> Result<Storage, JsError> {
         let Some((op, transport)) = service::named_registration(&name) else {
             return Err(
