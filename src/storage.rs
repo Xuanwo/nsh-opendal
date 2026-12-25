@@ -2,10 +2,14 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures_core::Stream;
-use nsh_core::element::{Held, JsError, JsObject, Later, System, class, module};
+use nsh_core::element::{
+    ClassDef, Held, JsError, JsHost, JsObject, JsOwned, Later, PropError, Quotas, Ret, System,
+    TsTypes, class, module,
+};
 use opendal::{EntryMode, Operator};
 use tokio::sync::Mutex;
 
@@ -19,6 +23,8 @@ pub const DEFAULT_MAX_LIST_ENTRIES: usize = 10_000;
 const MAX_PENDING_OPS: usize = 1024;
 /// Maximum in-flight bytes per VM across concurrent reads/writes (64 MiB).
 const MAX_IN_FLIGHT_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum bytes buffered into one allocation step of a read or stream chunk.
+const READ_CHUNK_BYTES: usize = 1024 * 1024;
 /// Quota bucket for pending operations.
 const QUOTA_PENDING: &str = "opendal.pending";
 /// Quota bucket for in-flight bytes.
@@ -34,14 +40,56 @@ fn take_pending(sys: &System) -> Result<Held, JsError> {
         })
 }
 
-fn reserve_bytes(sys: &System, len: usize) -> Result<Held, JsError> {
-    sys.quotas
+fn reserve_quota(quotas: &Quotas, len: usize) -> Result<Held, JsError> {
+    quotas
         .reserve(QUOTA_BYTES, len, MAX_IN_FLIGHT_BYTES)
         .ok_or_else(|| {
             error::quota_exceeded(format!(
                 "opendal exceeded the per-runtime limit of {MAX_IN_FLIGHT_BYTES} bytes in flight"
             ))
         })
+}
+
+fn reserve_bytes(sys: &System, len: usize) -> Result<Held, JsError> {
+    reserve_quota(&sys.quotas, len)
+}
+
+/// A byte result that keeps the VM's in-flight byte quota held until JavaScript
+/// takes the value.
+#[derive(Debug)]
+pub struct Holding<T> {
+    value: T,
+    _held: Vec<Held>,
+}
+
+impl<T> Holding<T> {
+    fn new(value: T, held: Vec<Held>) -> Self {
+        Self { value, _held: held }
+    }
+
+    fn unheld(value: T) -> Self {
+        Self {
+            value,
+            _held: Vec::new(),
+        }
+    }
+}
+
+impl<T: Ret> Ret for Holding<T> {
+    fn ts_type(types: &mut TsTypes) -> String {
+        T::ts_type(types)
+    }
+
+    fn into_js<'a>(self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        // The quota stays held while the value is converted and is released
+        // once JavaScript owns the result.
+        let Holding { value, _held } = self;
+        value.into_js(host)
+    }
+
+    fn classes(out: &mut Vec<&'static ClassDef>) {
+        T::classes(out);
+    }
 }
 
 /// Unified cloud and object storage powered by Apache OpenDAL.
@@ -93,7 +141,8 @@ pub struct ReadOptions {
     /// Byte offset to start reading from (inclusive).
     pub offset: Option<u64>,
     /// Maximum number of bytes to read. Defaults to 64 MiB for `read` and
-    /// `readText`.
+    /// `readText`. An explicit length returns fewer bytes at EOF instead of
+    /// failing; `length: 0` returns empty bytes.
     pub length: Option<u64>,
     /// Optional ETag to pass as `If-Match`.
     pub if_match: Option<String>,
@@ -264,38 +313,17 @@ impl Storage {
     }
 
     /// Reads an object's bytes (up to `length` or 64 MiB by default).
+    ///
+    /// An explicit `length` returns up to that many bytes and accepts EOF
+    /// early; unbounded reads reject with `ERR_FS_FILE_TOO_LARGE` when the
+    /// object exceeds the 64 MiB read limit. The returned bytes hold the VM's
+    /// in-flight byte quota until JavaScript takes the result.
     pub fn read(
         &self,
         path: String,
         options: Option<ReadOptions>,
         sys: System,
-    ) -> Result<Later<Vec<u8>>, JsError> {
-        let op = self.op.clone();
-        let opts = options.unwrap_or_default();
-        let max_bytes = validate_read_limit(opts.length)?;
-        let pending = take_pending(&sys)?;
-        let quotas = sys.quotas.clone();
-        Ok(Later::new::<JsError>(async move {
-            let _pending = pending;
-            let bytes = read_bounded(&op, &path, &opts, max_bytes).await?;
-            let _held = quotas
-                .reserve(QUOTA_BYTES, bytes.len(), MAX_IN_FLIGHT_BYTES)
-                .ok_or_else(|| {
-                    error::quota_exceeded(format!(
-                        "opendal exceeded the per-runtime limit of {MAX_IN_FLIGHT_BYTES} bytes in flight"
-                    ))
-                })?;
-            Ok(bytes)
-        }))
-    }
-
-    /// Reads an object as UTF-8 text (up to `length` or 64 MiB by default).
-    pub fn read_text(
-        &self,
-        path: String,
-        options: Option<ReadOptions>,
-        sys: System,
-    ) -> Result<Later<String>, JsError> {
+    ) -> Result<Later<Holding<Vec<u8>>>, JsError> {
         let op = self.op.clone();
         let opts = options.unwrap_or_default();
         let max_bytes = validate_read_limit(opts.length)?;
@@ -303,20 +331,40 @@ impl Storage {
         let quotas = sys.quotas.clone();
         Ok(Later::new(async move {
             let _pending = pending;
-            let bytes = read_bounded(&op, &path, &opts, max_bytes).await?;
-            let _held = quotas
-                .reserve(QUOTA_BYTES, bytes.len(), MAX_IN_FLIGHT_BYTES)
-                .ok_or_else(|| {
-                    error::quota_exceeded(format!(
-                        "opendal exceeded the per-runtime limit of {MAX_IN_FLIGHT_BYTES} bytes in flight"
-                    ))
-                })?;
-            String::from_utf8(bytes).map_err(|err| {
-                JsError::Error(format!("`{path}` is not valid UTF-8: {err}"))
-                    .with_code("EILSEQ")
-                    .with("syscall", "readText")
-                    .with("path", path.as_str())
-            })
+            read_bounded(&op, &path, &opts, max_bytes, &quotas).await
+        }))
+    }
+
+    /// Reads an object as UTF-8 text (up to `length` or 64 MiB by default).
+    ///
+    /// Range and quota behavior matches `read`; invalid UTF-8 rejects with
+    /// `EILSEQ`.
+    pub fn read_text(
+        &self,
+        path: String,
+        options: Option<ReadOptions>,
+        sys: System,
+    ) -> Result<Later<Holding<String>>, JsError> {
+        let op = self.op.clone();
+        let opts = options.unwrap_or_default();
+        let max_bytes = validate_read_limit(opts.length)?;
+        let pending = take_pending(&sys)?;
+        let quotas = sys.quotas.clone();
+        Ok(Later::new(async move {
+            let _pending = pending;
+            let Holding {
+                value: bytes,
+                _held,
+            } = read_bounded(&op, &path, &opts, max_bytes, &quotas).await?;
+            match String::from_utf8(bytes) {
+                Ok(text) => Ok(Holding::new(text, _held)),
+                Err(err) => Err(
+                    JsError::Error(format!("`{path}` is not valid UTF-8: {err}"))
+                        .with_code("EILSEQ")
+                        .with("syscall", "readText")
+                        .with("path", path.as_str()),
+                ),
+            }
         }))
     }
 
@@ -526,6 +574,9 @@ impl Storage {
     }
 
     /// Opens a streaming reader for `path` (reads in chunks via `next()`).
+    ///
+    /// An explicit `length` returns at most that many bytes from `offset` and
+    /// ends cleanly at EOF. See `Storage.read` for the shared range options.
     pub fn open_reader(
         &self,
         path: String,
@@ -537,42 +588,16 @@ impl Storage {
         let pending = take_pending(&sys)?;
         Ok(Later::new::<JsError>(async move {
             let _pending = pending;
-            let mut req = op.reader_with(&path);
-            if let Some(ref etag) = opts.if_match {
-                req = req.if_match(etag);
-            }
-            if let Some(ref etag) = opts.if_none_match {
-                req = req.if_none_match(etag);
-            }
-            if let Some(ref version) = opts.version {
-                req = req.version(version);
-            }
-            let reader = req
-                .await
-                .map_err(|err| error::from_opendal(err, "openReader", Some(&path)))?;
-
-            let start = opts.offset.unwrap_or(0);
-            let stream = match opts.length {
-                Some(len) => {
-                    let end = start.checked_add(len).ok_or_else(|| {
-                        JsError::Range("openReader: offset + length overflow".into())
-                            .with_code("ERR_OUT_OF_RANGE")
-                    })?;
-                    reader.into_stream(start..end).await
-                }
-                None => reader.into_stream(start..).await,
-            }
-            .map_err(|err| error::from_opendal(err, "openReader", Some(&path)))?;
-
-            Ok(StorageReader {
-                path,
-                stream: Arc::new(Mutex::new(Some(stream))),
-            })
+            open_reader_inner(&op, path, opts).await
         }))
     }
 
     /// Opens a streaming writer for `path`. Call `write()` / `writeText()`
     /// followed by `close()` to commit, or `abort()` to cancel.
+    ///
+    /// `close()` and `abort()` can be retried after a failure, and an
+    /// abandoned writer starts a best-effort background abort when its final
+    /// owner is dropped.
     pub fn open_writer(
         &self,
         path: String,
@@ -584,80 +609,311 @@ impl Storage {
         let pending = take_pending(&sys)?;
         Ok(Later::new::<JsError>(async move {
             let _pending = pending;
-            let mut req = op.writer_with(&path);
-            if let Some(ref ct) = opts.content_type {
-                req = req.content_type(ct);
-            }
-            if let Some(ref cc) = opts.cache_control {
-                req = req.cache_control(cc);
-            }
-            if let Some(ref cd) = opts.content_disposition {
-                req = req.content_disposition(cd);
-            }
-            if opts.if_not_exists.unwrap_or(false) {
-                req = req.if_not_exists(true);
-            }
-            if let Some(ref etag) = opts.if_match {
-                req = req.if_match(etag);
-            }
-            let writer = req
-                .await
-                .map_err(|err| error::from_opendal(err, "openWriter", Some(&path)))?;
-            Ok(StorageWriter {
-                path,
-                writer: Arc::new(Mutex::new(Some(writer))),
-            })
+            open_writer_inner(&op, path, opts).await
         }))
+    }
+}
+
+async fn open_reader_inner(
+    op: &Operator,
+    path: String,
+    opts: ReadOptions,
+) -> Result<StorageReader, JsError> {
+    let start = opts.offset.unwrap_or(0);
+    if let Some(len) = opts.length {
+        start.checked_add(len).ok_or_else(|| {
+            JsError::Range("openReader: offset + length overflow".into())
+                .with_code("ERR_OUT_OF_RANGE")
+        })?;
+    }
+
+    let mut req = op.reader_with(&path);
+    if let Some(ref etag) = opts.if_match {
+        req = req.if_match(etag);
+    }
+    if let Some(ref etag) = opts.if_none_match {
+        req = req.if_none_match(etag);
+    }
+    if let Some(ref version) = opts.version {
+        req = req.version(version);
+    }
+    let reader = req
+        .await
+        .map_err(|err| error::from_opendal(err, "openReader", Some(&path)))?;
+
+    let stream = if opts.length == Some(0) {
+        None
+    } else {
+        Some(
+            reader
+                .into_stream(start..)
+                .await
+                .map_err(|err| error::from_opendal(err, "openReader", Some(&path)))?,
+        )
+    };
+    Ok(StorageReader {
+        state: Arc::new(ReaderState {
+            path,
+            inner: Mutex::new(ReaderInner {
+                stream,
+                pending: None,
+                remaining: opts.length,
+            }),
+            reading: AtomicBool::new(false),
+        }),
+    })
+}
+
+async fn open_writer_inner(
+    op: &Operator,
+    path: String,
+    opts: WriteOptions,
+) -> Result<StorageWriter, JsError> {
+    let runtime = tokio::runtime::Handle::try_current().ok();
+    let mut req = op.writer_with(&path);
+    if let Some(ref ct) = opts.content_type {
+        req = req.content_type(ct);
+    }
+    if let Some(ref cc) = opts.cache_control {
+        req = req.cache_control(cc);
+    }
+    if let Some(ref cd) = opts.content_disposition {
+        req = req.content_disposition(cd);
+    }
+    if opts.if_not_exists.unwrap_or(false) {
+        req = req.if_not_exists(true);
+    }
+    if let Some(ref etag) = opts.if_match {
+        req = req.if_match(etag);
+    }
+    let writer = req
+        .await
+        .map_err(|err| error::from_opendal(err, "openWriter", Some(&path)))?;
+    Ok(StorageWriter {
+        state: Arc::new(WriterState {
+            path,
+            writer: Mutex::new(Some(writer)),
+            runtime,
+        }),
+    })
+}
+
+/// State shared by all clones of a streaming reader handle.
+struct ReaderState {
+    path: String,
+    inner: Mutex<ReaderInner>,
+    reading: AtomicBool,
+}
+
+struct ReaderInner {
+    stream: Option<opendal::BufferStream>,
+    pending: Option<opendal::Buffer>,
+    remaining: Option<u64>,
+}
+
+/// Marks one `next()` call in progress and clears it on drop, including task
+/// cancellation.
+struct ReaderReading(Arc<ReaderState>);
+
+impl Drop for ReaderReading {
+    fn drop(&mut self) {
+        self.0.reading.store(false, Ordering::Release);
+    }
+}
+
+impl ReaderState {
+    fn start_next(self: &Arc<Self>) -> Result<ReaderReading, JsError> {
+        if self.reading.swap(true, Ordering::AcqRel) {
+            return Err(JsError::Type(
+                "StorageReader.next() already has an outstanding read".into(),
+            ));
+        }
+        Ok(ReaderReading(self.clone()))
     }
 }
 
 /// A chunked streaming reader returned by `Storage.openReader`.
 #[class]
 pub struct StorageReader {
-    path: String,
-    stream: Arc<Mutex<Option<opendal::BufferStream>>>,
+    state: Arc<ReaderState>,
 }
 
 #[class]
 impl StorageReader {
     /// Reads the next chunk of bytes, or resolves with `null` at EOF or after
-    /// `close()`.
-    pub fn next(&self, sys: System) -> Result<Later<Option<Vec<u8>>>, JsError> {
-        let stream = self.stream.clone();
-        let path = self.path.clone();
+    /// `close()`. Overlapping calls reject immediately with a `TypeError`.
+    pub fn next(&self, sys: System) -> Result<Later<Holding<Option<Vec<u8>>>>, JsError> {
+        let reading = self.state.start_next()?;
         let pending = take_pending(&sys)?;
+        let state = self.state.clone();
+        let quotas = sys.quotas.clone();
         Ok(Later::new(async move {
             let _pending = pending;
-            let mut guard = stream.lock().await;
-            let Some(inner) = guard.as_mut() else {
-                return Ok(None);
-            };
-            match std::future::poll_fn(|cx| std::pin::Pin::new(&mut *inner).poll_next(cx)).await {
-                Some(Ok(buf)) => Ok(Some(buf.to_vec())),
-                Some(Err(err)) => Err(error::from_opendal(err, "read", Some(&path))),
-                None => {
-                    *guard = None;
-                    Ok(None)
-                }
-            }
+            let _reading = reading;
+            next_reader_chunk(&state, &quotas).await
         }))
     }
 
     /// Closes the reader and releases its underlying stream.
     pub fn close(&self) -> Result<Later<()>, JsError> {
-        let stream = self.stream.clone();
+        let state = self.state.clone();
         Ok(Later::new::<JsError>(async move {
-            *stream.lock().await = None;
+            let mut inner = state.inner.lock().await;
+            inner.stream = None;
+            inner.pending = None;
+            inner.remaining = Some(0);
             Ok(())
         }))
+    }
+}
+
+async fn next_reader_chunk(
+    state: &ReaderState,
+    quotas: &Quotas,
+) -> Result<Holding<Option<Vec<u8>>>, JsError> {
+    let mut inner = state.inner.lock().await;
+    loop {
+        if let Some(pending_len) = inner.pending.as_ref().map(opendal::Buffer::len) {
+            if pending_len == 0 {
+                inner.pending = None;
+                continue;
+            }
+            let take = match inner.remaining {
+                Some(0) => {
+                    inner.pending = None;
+                    inner.stream = None;
+                    return Ok(Holding::unheld(None));
+                }
+                Some(remaining) => {
+                    (remaining.min(READ_CHUNK_BYTES as u64) as usize).min(pending_len)
+                }
+                None => pending_len.min(READ_CHUNK_BYTES),
+            };
+            let guard = reserve_quota(quotas, take)?;
+            let pending = inner.pending.take().expect("pending buffer must exist");
+            let (head, tail) = split_buffer(pending, take);
+            let bytes = head.to_vec();
+            if let Some(remaining) = inner.remaining.as_mut() {
+                *remaining -= take as u64;
+            }
+            if inner.remaining == Some(0) {
+                inner.pending = None;
+                inner.stream = None;
+            } else {
+                inner.pending = tail;
+            }
+            return Ok(Holding::new(Some(bytes), vec![guard]));
+        }
+
+        let Some(stream) = inner.stream.as_mut() else {
+            return Ok(Holding::unheld(None));
+        };
+        let next = std::future::poll_fn(|cx| std::pin::Pin::new(&mut *stream).poll_next(cx)).await;
+        match next {
+            Some(Ok(buf)) => {
+                if buf.is_empty() {
+                    continue;
+                }
+                if inner.remaining == Some(0) {
+                    inner.stream = None;
+                    return Ok(Holding::unheld(None));
+                }
+                inner.pending = Some(buf);
+            }
+            Some(Err(err)) if err.kind() == opendal::ErrorKind::RangeNotSatisfied => {
+                inner.stream = None;
+                return Ok(Holding::unheld(None));
+            }
+            Some(Err(err)) => return Err(error::from_opendal(err, "read", Some(&state.path))),
+            None => {
+                inner.stream = None;
+                return Ok(Holding::unheld(None));
+            }
+        }
+    }
+}
+
+fn split_buffer(buf: opendal::Buffer, take: usize) -> (opendal::Buffer, Option<opendal::Buffer>) {
+    if take < buf.len() {
+        let head = buf.slice(..take);
+        let tail = buf.slice(take..);
+        (head, Some(tail))
+    } else {
+        (buf, None)
+    }
+}
+
+/// State shared by all owners of a streaming writer handle.
+struct WriterState {
+    path: String,
+    writer: Mutex<Option<opendal::Writer>>,
+    runtime: Option<tokio::runtime::Handle>,
+}
+
+impl WriterState {
+    async fn write(&self, data: Vec<u8>) -> Result<(), JsError> {
+        let mut guard = self.writer.lock().await;
+        let Some(inner) = guard.as_mut() else {
+            return Err(JsError::Error("StorageWriter is already closed".into())
+                .with_code("EINVAL")
+                .with("syscall", "write")
+                .with("path", self.path.as_str()));
+        };
+        inner
+            .write(data)
+            .await
+            .map_err(|err| error::from_opendal(err, "write", Some(&self.path)))
+    }
+
+    async fn close(&self) -> Result<(), JsError> {
+        let mut guard = self.writer.lock().await;
+        let Some(inner) = guard.as_mut() else {
+            return Ok(());
+        };
+        inner
+            .close()
+            .await
+            .map(|_| ())
+            .map_err(|err| error::from_opendal(err, "close", Some(&self.path)))?;
+        *guard = None;
+        Ok(())
+    }
+
+    async fn abort(&self) -> Result<(), JsError> {
+        let mut guard = self.writer.lock().await;
+        let Some(inner) = guard.as_mut() else {
+            return Ok(());
+        };
+        inner
+            .abort()
+            .await
+            .map_err(|err| error::from_opendal(err, "abort", Some(&self.path)))?;
+        *guard = None;
+        Ok(())
+    }
+}
+
+impl Drop for WriterState {
+    fn drop(&mut self) {
+        let Some(mut writer) = self.writer.get_mut().take() else {
+            return;
+        };
+        let Some(runtime) = self.runtime.take() else {
+            return;
+        };
+        let path = self.path.clone();
+        runtime.spawn(async move {
+            if let Err(err) = writer.abort().await {
+                log::warn!("nsh-opendal: failed to abort abandoned writer for `{path}`: {err}");
+            }
+        });
     }
 }
 
 /// A streaming writer returned by `Storage.openWriter`.
 #[class]
 pub struct StorageWriter {
-    path: String,
-    writer: Arc<Mutex<Option<opendal::Writer>>>,
+    state: Arc<WriterState>,
 }
 
 #[class]
@@ -665,23 +921,12 @@ impl StorageWriter {
     /// Appends raw bytes to the writer. Call `close()` to commit all written
     /// data.
     pub fn write(&self, data: Vec<u8>, sys: System) -> Result<Later<()>, JsError> {
-        let writer = self.writer.clone();
-        let path = self.path.clone();
+        let state = self.state.clone();
         let pending = take_pending(&sys)?;
         let held = reserve_bytes(&sys, data.len())?;
         Ok(Later::new(async move {
             let _guards = (pending, held);
-            let mut guard = writer.lock().await;
-            let Some(inner) = guard.as_mut() else {
-                return Err(JsError::Error("StorageWriter is already closed".into())
-                    .with_code("EINVAL")
-                    .with("syscall", "write")
-                    .with("path", path.as_str()));
-            };
-            inner
-                .write(data)
-                .await
-                .map_err(|err| error::from_opendal(err, "write", Some(&path)))
+            state.write(data).await
         }))
     }
 
@@ -690,41 +935,25 @@ impl StorageWriter {
         self.write(text.into_bytes(), sys)
     }
 
-    /// Commits the written object and closes the writer.
+    /// Commits the written object and closes the writer. A failed or cancelled
+    /// close keeps the writer available for `abort()`.
     pub fn close(&self, sys: System) -> Result<Later<()>, JsError> {
-        let writer = self.writer.clone();
-        let path = self.path.clone();
+        let state = self.state.clone();
         let pending = take_pending(&sys)?;
         Ok(Later::new(async move {
             let _pending = pending;
-            let mut guard = writer.lock().await;
-            let Some(mut inner) = guard.take() else {
-                return Ok(());
-            };
-            inner
-                .close()
-                .await
-                .map(|_| ())
-                .map_err(|err| error::from_opendal(err, "close", Some(&path)))
+            state.close().await
         }))
     }
 
     /// Aborts the in-progress write and discards uncommitted uploads where
-    /// supported by the backend.
+    /// supported by the backend. A failed abort can be retried.
     pub fn abort(&self, sys: System) -> Result<Later<()>, JsError> {
-        let writer = self.writer.clone();
-        let path = self.path.clone();
+        let state = self.state.clone();
         let pending = take_pending(&sys)?;
         Ok(Later::new(async move {
             let _pending = pending;
-            let mut guard = writer.lock().await;
-            let Some(mut inner) = guard.take() else {
-                return Ok(());
-            };
-            inner
-                .abort()
-                .await
-                .map_err(|err| error::from_opendal(err, "abort", Some(&path)))
+            state.abort().await
         }))
     }
 }
@@ -740,13 +969,45 @@ fn validate_read_limit(length: Option<u64>) -> Result<usize, JsError> {
     }
 }
 
+fn read_too_large(path: &str, max_bytes: usize) -> JsError {
+    JsError::Range(format!("`{path}` is over the {max_bytes}-byte read limit"))
+        .with_code("ERR_FS_FILE_TOO_LARGE")
+        .with("syscall", "read")
+        .with("path", path)
+}
+
+fn append_buffer(
+    bytes: &mut Vec<u8>,
+    held: &mut Vec<Held>,
+    quotas: &Quotas,
+    buf: &opendal::Buffer,
+) -> Result<(), JsError> {
+    for chunk in buf.chunks(READ_CHUNK_BYTES) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let guard = reserve_quota(quotas, chunk.len())?;
+        let piece = chunk.to_bytes();
+        bytes.extend_from_slice(&piece[..]);
+        held.push(guard);
+    }
+    Ok(())
+}
+
 async fn read_bounded(
     op: &Operator,
     path: &str,
     opts: &ReadOptions,
     max_bytes: usize,
-) -> Result<Vec<u8>, JsError> {
-    let mut req = op.read_with(path);
+    quotas: &Quotas,
+) -> Result<Holding<Vec<u8>>, JsError> {
+    if let (Some(offset), Some(length)) = (opts.offset, opts.length) {
+        offset.checked_add(length).ok_or_else(|| {
+            JsError::Range("read: offset + length overflow".into()).with_code("ERR_OUT_OF_RANGE")
+        })?;
+    }
+
+    let mut req = op.reader_with(path);
     if let Some(ref etag) = opts.if_match {
         req = req.if_match(etag);
     }
@@ -756,54 +1017,59 @@ async fn read_bounded(
     if let Some(ref version) = opts.version {
         req = req.version(version);
     }
+    let reader = req
+        .await
+        .map_err(|err| error::from_opendal(err, "read", Some(path)))?;
+    if opts.length == Some(0) {
+        return Ok(Holding::unheld(Vec::new()));
+    }
 
-    match (opts.offset, opts.length) {
-        (Some(offset), Some(length)) => {
-            let end = offset.checked_add(length).ok_or_else(|| {
-                JsError::Range("read: offset + length overflow".into())
-                    .with_code("ERR_OUT_OF_RANGE")
-            })?;
-            req = req.range(offset..end);
+    let start = opts.offset.unwrap_or(0);
+    let mut stream = reader
+        .into_stream(start..)
+        .await
+        .map_err(|err| error::from_opendal(err, "read", Some(path)))?;
+    let explicit = opts.length.map(|len| len as usize);
+    let mut bytes = Vec::new();
+    let mut held = Vec::new();
+
+    loop {
+        if explicit.is_some_and(|len| bytes.len() >= len) {
+            break;
         }
-        (Some(offset), None) => {
-            req = req.range(offset..);
+        let next = std::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)).await;
+        let buf = match next {
+            Some(Ok(buf)) => buf,
+            Some(Err(err)) if err.kind() == opendal::ErrorKind::RangeNotSatisfied => break,
+            Some(Err(err)) => return Err(error::from_opendal(err, "read", Some(path))),
+            None => break,
+        };
+        if buf.is_empty() {
+            continue;
         }
-        (None, Some(length)) => {
-            req = req.range(0..length);
-        }
-        (None, None) => {
-            // Check size up front when no explicit range is given so huge
-            // objects are rejected before buffering into memory.
-            let meta = op
-                .stat(path)
-                .await
-                .map_err(|err| error::from_opendal(err, "read", Some(path)))?;
-            if meta.content_length() > max_bytes as u64 {
-                return Err(JsError::Range(format!(
-                    "`{path}` is {} bytes, over the {max_bytes}-byte read limit",
-                    meta.content_length()
-                ))
-                .with_code("ERR_FS_FILE_TOO_LARGE")
-                .with("syscall", "read")
-                .with("path", path));
+        match explicit {
+            Some(len) => {
+                let remaining = len - bytes.len();
+                if buf.len() > remaining {
+                    let head = buf.slice(..remaining);
+                    append_buffer(&mut bytes, &mut held, quotas, &head)?;
+                    break;
+                }
+                append_buffer(&mut bytes, &mut held, quotas, &buf)?;
+                if bytes.len() == len {
+                    break;
+                }
+            }
+            None => {
+                let remaining = max_bytes - bytes.len();
+                if buf.len() > remaining {
+                    return Err(read_too_large(path, max_bytes));
+                }
+                append_buffer(&mut bytes, &mut held, quotas, &buf)?;
             }
         }
     }
-
-    let buf = req
-        .await
-        .map_err(|err| error::from_opendal(err, "read", Some(path)))?;
-    let bytes = buf.to_vec();
-    if bytes.len() > max_bytes {
-        return Err(JsError::Range(format!(
-            "`{path}` returned {} bytes, over the {max_bytes}-byte read limit",
-            bytes.len()
-        ))
-        .with_code("ERR_FS_FILE_TOO_LARGE")
-        .with("syscall", "read")
-        .with("path", path));
-    }
-    Ok(bytes)
+    Ok(Holding::new(bytes, held))
 }
 
 async fn write_with_options(
@@ -910,5 +1176,778 @@ fn presigned_from_opendal(req: opendal::raw::PresignedRequest) -> PresignedReque
         method: req.method().as_str().to_owned(),
         url: req.uri().to_string(),
         headers,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use nsh_core::JsonValue;
+    use nsh_core::element::{CallbackHandle, ClassInstance, JsKind, JsRaw, codes};
+    use opendal::raw::{
+        OpCopy, OpCreateDir, OpList, OpPresign, OpRead, OpRename, OpStat, OpWrite, RpCreateDir,
+        RpPresign, RpRename, RpStat, ServiceInfo, oio,
+    };
+    use opendal::{
+        Buffer, Capability, ErrorKind, Hints, Metadata, MetadataBuilder, OperationContext,
+        Operator, Result as OdResult,
+    };
+    use tokio::sync::Notify;
+
+    use super::*;
+
+    fn read_options(offset: Option<u64>, length: Option<u64>) -> ReadOptions {
+        ReadOptions {
+            offset,
+            length,
+            ..ReadOptions::default()
+        }
+    }
+
+    async fn memory_operator() -> Operator {
+        opendal::install_default();
+        Operator::via_iter("memory", std::iter::empty::<(String, String)>()).unwrap()
+    }
+
+    async fn read_value(
+        op: &Operator,
+        path: &str,
+        opts: ReadOptions,
+        max_bytes: usize,
+        quotas: &Quotas,
+    ) -> Result<Vec<u8>, JsError> {
+        let holding = read_bounded(op, path, &opts, max_bytes, quotas).await?;
+        assert_eq!(quotas.held(QUOTA_BYTES), holding.value.len());
+        Ok(holding.value.clone())
+    }
+
+    #[tokio::test]
+    async fn explicit_length_reads_accept_short_and_empty_objects_and_offsets() {
+        let op = memory_operator().await;
+        op.write("obj", "0123456789").await.unwrap();
+        op.write("empty", "").await.unwrap();
+        let quotas = Quotas::default();
+
+        struct Case {
+            path: &'static str,
+            offset: Option<u64>,
+            length: Option<u64>,
+            max_bytes: usize,
+            expected: &'static [u8],
+        }
+        let cases = [
+            Case {
+                path: "obj",
+                offset: Some(2),
+                length: Some(4),
+                max_bytes: 4,
+                expected: b"2345",
+            },
+            Case {
+                path: "obj",
+                offset: Some(8),
+                length: Some(10),
+                max_bytes: 10,
+                expected: b"89",
+            },
+            Case {
+                path: "obj",
+                offset: None,
+                length: Some(100),
+                max_bytes: 100,
+                expected: b"0123456789",
+            },
+            Case {
+                path: "obj",
+                offset: Some(5),
+                length: None,
+                max_bytes: DEFAULT_MAX_READ_BYTES,
+                expected: b"56789",
+            },
+            Case {
+                path: "obj",
+                offset: Some(10),
+                length: Some(5),
+                max_bytes: 5,
+                expected: b"",
+            },
+            Case {
+                path: "obj",
+                offset: Some(20),
+                length: Some(5),
+                max_bytes: 5,
+                expected: b"",
+            },
+            Case {
+                path: "obj",
+                offset: Some(20),
+                length: None,
+                max_bytes: DEFAULT_MAX_READ_BYTES,
+                expected: b"",
+            },
+            Case {
+                path: "obj",
+                offset: Some(2),
+                length: Some(0),
+                max_bytes: 0,
+                expected: b"",
+            },
+            Case {
+                path: "empty",
+                offset: None,
+                length: Some(5),
+                max_bytes: 5,
+                expected: b"",
+            },
+            Case {
+                path: "empty",
+                offset: Some(0),
+                length: None,
+                max_bytes: DEFAULT_MAX_READ_BYTES,
+                expected: b"",
+            },
+        ];
+        for case in cases {
+            let actual = read_value(
+                &op,
+                case.path,
+                read_options(case.offset, case.length),
+                case.max_bytes,
+                &quotas,
+            )
+            .await
+            .unwrap_or_else(|err| {
+                panic!("{} {:?}/{:?}: {err:?}", case.path, case.offset, case.length)
+            });
+            assert_eq!(
+                actual, case.expected,
+                "{} {:?}/{:?}",
+                case.path, case.offset, case.length
+            );
+            assert_eq!(quotas.held(QUOTA_BYTES), 0);
+        }
+
+        let err = read_value(
+            &op,
+            "obj",
+            read_options(Some(u64::MAX), Some(1)),
+            1,
+            &quotas,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), Some("ERR_OUT_OF_RANGE"));
+        assert!(
+            read_value(
+                &op,
+                "obj",
+                read_options(Some(u64::MAX), Some(0)),
+                0,
+                &quotas,
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+
+        let too_large = validate_read_limit(Some(DEFAULT_MAX_READ_BYTES as u64 + 1)).unwrap_err();
+        assert_eq!(too_large.code(), Some("ERR_OUT_OF_RANGE"));
+    }
+
+    #[tokio::test]
+    async fn unbounded_reads_stream_reject_overflow_and_keep_quota_until_drop() {
+        let op = memory_operator().await;
+        op.write("obj", "0123456789").await.unwrap();
+        let quotas = Quotas::default();
+
+        let err = read_bounded(&op, "obj", &read_options(None, None), 8, &quotas)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Some("ERR_FS_FILE_TOO_LARGE"));
+        assert_eq!(quotas.held(QUOTA_BYTES), 0);
+
+        let err = read_bounded(&op, "obj", &read_options(Some(2), None), 7, &quotas)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Some("ERR_FS_FILE_TOO_LARGE"));
+        assert_eq!(quotas.held(QUOTA_BYTES), 0);
+
+        let holding = read_bounded(&op, "obj", &read_options(Some(2), None), 8, &quotas)
+            .await
+            .unwrap();
+        assert_eq!(holding.value, b"23456789");
+        assert_eq!(quotas.held(QUOTA_BYTES), 8);
+        drop(holding);
+        assert_eq!(quotas.held(QUOTA_BYTES), 0);
+    }
+
+    #[tokio::test]
+    async fn read_quota_is_reserved_incrementally_and_released_on_failure() {
+        let op = memory_operator().await;
+        op.write("large", vec![b'x'; READ_CHUNK_BYTES * 2])
+            .await
+            .unwrap();
+        let quotas = Quotas::default();
+        let pre_reserved = MAX_IN_FLIGHT_BYTES - (READ_CHUNK_BYTES + 1);
+        let pre = quotas
+            .reserve(QUOTA_BYTES, pre_reserved, MAX_IN_FLIGHT_BYTES)
+            .unwrap();
+
+        let err = read_bounded(
+            &op,
+            "large",
+            &read_options(None, None),
+            DEFAULT_MAX_READ_BYTES,
+            &quotas,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), Some(codes::QUOTA_EXCEEDED));
+        assert_eq!(quotas.held(QUOTA_BYTES), pre_reserved);
+        drop(pre);
+        assert_eq!(quotas.held(QUOTA_BYTES), 0);
+
+        op.write("small", "hello").await.unwrap();
+        let holding = read_bounded(
+            &op,
+            "small",
+            &read_options(None, None),
+            DEFAULT_MAX_READ_BYTES,
+            &quotas,
+        )
+        .await
+        .unwrap();
+        assert_eq!(holding.value, b"hello");
+        assert_eq!(quotas.held(QUOTA_BYTES), 5);
+        drop(holding);
+        assert_eq!(quotas.held(QUOTA_BYTES), 0);
+    }
+
+    struct QuotaProbe {
+        quotas: Quotas,
+        expected: usize,
+    }
+
+    impl Ret for QuotaProbe {
+        fn ts_type(_types: &mut TsTypes) -> String {
+            "never".into()
+        }
+
+        fn into_js<'a>(self, _host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+            assert_eq!(self.quotas.held(QUOTA_BYTES), self.expected);
+            Err(PropError("probe done".into()))
+        }
+    }
+
+    struct DummyHost;
+
+    impl JsHost for DummyHost {
+        fn kind(&self, _v: JsRaw) -> JsKind {
+            unimplemented!()
+        }
+        fn bool(&self, _v: JsRaw) -> Option<bool> {
+            unimplemented!()
+        }
+        fn number(&self, _v: JsRaw) -> Option<f64> {
+            unimplemented!()
+        }
+        fn string(&self, _v: JsRaw) -> Option<String> {
+            unimplemented!()
+        }
+        fn bytes(&self, _v: JsRaw) -> Option<Vec<u8>> {
+            unimplemented!()
+        }
+        fn len(&self, _v: JsRaw) -> Result<Option<usize>, PropError> {
+            unimplemented!()
+        }
+        fn index(&self, _v: JsRaw, _i: usize) -> Result<JsRaw, PropError> {
+            unimplemented!()
+        }
+        fn field(&self, _v: JsRaw, _key: &str) -> Result<JsRaw, PropError> {
+            unimplemented!()
+        }
+        fn keys(&self, _v: JsRaw) -> Result<Vec<String>, PropError> {
+            unimplemented!()
+        }
+        fn date(&self, _v: JsRaw) -> Option<f64> {
+            unimplemented!()
+        }
+        fn to_json(&self, _v: JsRaw) -> Result<JsonValue, PropError> {
+            unimplemented!()
+        }
+        fn describe(&self, _v: JsRaw) -> String {
+            unimplemented!()
+        }
+        fn style(&self, _v: JsRaw) -> Result<nsh_core::StylePatch, PropError> {
+            unimplemented!()
+        }
+        fn node(&self, _v: JsRaw) -> Option<nsh_core::NodeId> {
+            unimplemented!()
+        }
+        fn node_value(&self, _id: nsh_core::NodeId) -> JsRaw {
+            unimplemented!()
+        }
+        fn instance(&self, _v: JsRaw) -> Option<std::rc::Rc<dyn ClassInstance>> {
+            unimplemented!()
+        }
+        fn callback(&self, _v: JsRaw) -> Option<std::rc::Rc<dyn CallbackHandle>> {
+            unimplemented!()
+        }
+        fn free(&self, _v: JsRaw) {}
+        fn undefined(&self) -> JsRaw {
+            unimplemented!()
+        }
+        fn null(&self) -> JsRaw {
+            unimplemented!()
+        }
+        fn new_bool(&self, _b: bool) -> JsRaw {
+            unimplemented!()
+        }
+        fn new_number(&self, _n: f64) -> JsRaw {
+            unimplemented!()
+        }
+        fn new_string(&self, _s: &str) -> Result<JsRaw, PropError> {
+            unimplemented!()
+        }
+        fn new_bytes(&self, _bytes: &[u8]) -> Result<JsRaw, PropError> {
+            unimplemented!()
+        }
+        fn new_date(&self, _millis: f64) -> Result<JsRaw, PropError> {
+            unimplemented!()
+        }
+        fn new_array(&self, _items: Vec<JsRaw>) -> Result<JsRaw, PropError> {
+            unimplemented!()
+        }
+        fn new_object(&self) -> Result<JsRaw, PropError> {
+            unimplemented!()
+        }
+        fn set_field(&self, _obj: JsRaw, _key: &str, _value: JsRaw) -> Result<(), PropError> {
+            unimplemented!()
+        }
+        fn json(&self, _v: &JsonValue) -> Result<JsRaw, PropError> {
+            unimplemented!()
+        }
+        fn wrap(&self, _instance: std::rc::Rc<dyn ClassInstance>) -> Result<JsRaw, PropError> {
+            unimplemented!()
+        }
+        fn arg(&self, _i: usize) -> JsRaw {
+            unimplemented!()
+        }
+        fn this(&self) -> JsRaw {
+            unimplemented!()
+        }
+        fn construct(&self, _instance: std::rc::Rc<dyn ClassInstance>) -> Result<JsRaw, PropError> {
+            unimplemented!()
+        }
+    }
+
+    #[test]
+    fn holding_keeps_quota_during_js_conversion_and_releases_after_handoff() {
+        let quotas = Quotas::default();
+        let held = quotas.reserve(QUOTA_BYTES, 7, MAX_IN_FLIGHT_BYTES).unwrap();
+        let holding = Holding::new(
+            QuotaProbe {
+                quotas: quotas.clone(),
+                expected: 7,
+            },
+            vec![held],
+        );
+        assert_eq!(quotas.held(QUOTA_BYTES), 7);
+        let err = holding.into_js(&DummyHost).unwrap_err();
+        assert_eq!(err.0, "probe done");
+        assert_eq!(quotas.held(QUOTA_BYTES), 0);
+    }
+
+    #[derive(Debug)]
+    struct MockWriteState {
+        close_fail_once: AtomicBool,
+        abort_fail_once: AtomicBool,
+        block_close: AtomicBool,
+        close_started: Notify,
+        aborted: Notify,
+        close_calls: AtomicUsize,
+        abort_calls: AtomicUsize,
+    }
+
+    impl MockWriteState {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                close_fail_once: AtomicBool::new(false),
+                abort_fail_once: AtomicBool::new(false),
+                block_close: AtomicBool::new(false),
+                close_started: Notify::new(),
+                aborted: Notify::new(),
+                close_calls: AtomicUsize::new(0),
+                abort_calls: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct MockWriteService {
+        state: Arc<MockWriteState>,
+    }
+
+    struct MockWriter {
+        state: Arc<MockWriteState>,
+    }
+
+    impl oio::Write for MockWriter {
+        async fn write(&mut self, _bs: Buffer) -> OdResult<()> {
+            Ok(())
+        }
+
+        async fn close(&mut self) -> OdResult<Metadata> {
+            self.state.close_calls.fetch_add(1, Ordering::SeqCst);
+            if self.state.block_close.load(Ordering::SeqCst) {
+                self.state.close_started.notify_one();
+                std::future::pending::<()>().await;
+            }
+            if self.state.close_fail_once.swap(false, Ordering::SeqCst) {
+                return Err(opendal::Error::new(
+                    ErrorKind::Unexpected,
+                    "injected close failure",
+                ));
+            }
+            Ok(MetadataBuilder::unknown().build())
+        }
+
+        async fn abort(&mut self) -> OdResult<()> {
+            self.state.abort_calls.fetch_add(1, Ordering::SeqCst);
+            if self.state.abort_fail_once.swap(false, Ordering::SeqCst) {
+                return Err(opendal::Error::new(
+                    ErrorKind::Unexpected,
+                    "injected abort failure",
+                ));
+            }
+            self.state.aborted.notify_one();
+            Ok(())
+        }
+    }
+
+    fn unsupported() -> opendal::Error {
+        opendal::Error::new(ErrorKind::Unsupported, "unsupported in writer test")
+    }
+
+    impl opendal::raw::Service for MockWriteService {
+        type Reader = ();
+        type Writer = MockWriter;
+        type Lister = ();
+        type Deleter = ();
+        type Copier = ();
+        type Composer = ();
+
+        fn info(&self) -> ServiceInfo {
+            ServiceInfo::new("mock", "/", "mock-writer")
+        }
+
+        fn capability(&self) -> Capability {
+            Capability::new()
+                .with_write(true)
+                .with_write_can_multi(true)
+                .with_write_can_empty(true)
+        }
+
+        fn hints(&self) -> Hints {
+            Hints::new()
+        }
+
+        async fn create_dir(
+            &self,
+            _ctx: &OperationContext,
+            _path: &str,
+            _args: OpCreateDir,
+        ) -> OdResult<RpCreateDir> {
+            Err(unsupported())
+        }
+
+        async fn stat(
+            &self,
+            _ctx: &OperationContext,
+            _path: &str,
+            _args: OpStat,
+        ) -> OdResult<RpStat> {
+            Err(unsupported())
+        }
+
+        fn read(
+            &self,
+            _ctx: &OperationContext,
+            _path: &str,
+            _args: OpRead,
+        ) -> OdResult<Self::Reader> {
+            Err(unsupported())
+        }
+
+        fn write(
+            &self,
+            _ctx: &OperationContext,
+            _path: &str,
+            _args: OpWrite,
+        ) -> OdResult<Self::Writer> {
+            Ok(MockWriter {
+                state: self.state.clone(),
+            })
+        }
+
+        fn delete(&self, _ctx: &OperationContext) -> OdResult<Self::Deleter> {
+            Err(unsupported())
+        }
+
+        fn list(
+            &self,
+            _ctx: &OperationContext,
+            _path: &str,
+            _args: OpList,
+        ) -> OdResult<Self::Lister> {
+            Err(unsupported())
+        }
+
+        fn copy(
+            &self,
+            _ctx: &OperationContext,
+            _from: &str,
+            _to: &str,
+            _args: OpCopy,
+        ) -> OdResult<Self::Copier> {
+            Err(unsupported())
+        }
+
+        async fn rename(
+            &self,
+            _ctx: &OperationContext,
+            _from: &str,
+            _to: &str,
+            _args: OpRename,
+        ) -> OdResult<RpRename> {
+            Err(unsupported())
+        }
+
+        async fn presign(
+            &self,
+            _ctx: &OperationContext,
+            _path: &str,
+            _args: OpPresign,
+        ) -> OdResult<RpPresign> {
+            Err(unsupported())
+        }
+    }
+
+    fn writer_operator(state: Arc<MockWriteState>) -> Operator {
+        Operator::from_parts(
+            OperationContext::new(),
+            Arc::new(MockWriteService { state }),
+        )
+    }
+
+    async fn open_mock_writer(state: Arc<MockWriteState>) -> StorageWriter {
+        let op = writer_operator(state);
+        open_writer_inner(&op, "target".into(), WriteOptions::default())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn writer_close_failure_keeps_writer_for_abort_recovery() {
+        let state = MockWriteState::new();
+        state.close_fail_once.store(true, Ordering::SeqCst);
+        let writer = open_mock_writer(state.clone()).await;
+        writer.state.write(b"hello".to_vec()).await.unwrap();
+
+        let err = writer.state.close().await.unwrap_err();
+        assert_eq!(err.code(), Some("EIO"));
+        assert_eq!(state.close_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.abort_calls.load(Ordering::SeqCst), 0);
+
+        writer.state.abort().await.unwrap();
+        assert_eq!(state.abort_calls.load(Ordering::SeqCst), 1);
+        drop(writer);
+        assert_eq!(state.abort_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn writer_failed_abort_can_be_retried() {
+        let state = MockWriteState::new();
+        state.abort_fail_once.store(true, Ordering::SeqCst);
+        let writer = open_mock_writer(state.clone()).await;
+        writer.state.write(b"hello".to_vec()).await.unwrap();
+
+        let err = writer.state.abort().await.unwrap_err();
+        assert_eq!(err.code(), Some("EIO"));
+        assert_eq!(state.abort_calls.load(Ordering::SeqCst), 1);
+
+        writer.state.abort().await.unwrap();
+        assert_eq!(state.abort_calls.load(Ordering::SeqCst), 2);
+        writer.state.abort().await.unwrap();
+        assert_eq!(state.abort_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn cancelled_close_keeps_writer_available_for_abort() {
+        let state = MockWriteState::new();
+        state.block_close.store(true, Ordering::SeqCst);
+        let writer = open_mock_writer(state.clone()).await;
+        writer.state.write(b"hello".to_vec()).await.unwrap();
+
+        let started = state.close_started.notified();
+        tokio::pin!(started);
+        let mut close = Box::pin(writer.state.close());
+        tokio::select! {
+            () = &mut started => {}
+            result = &mut close => panic!("close unexpectedly completed: {result:?}"),
+        }
+        drop(close);
+        assert_eq!(state.close_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.abort_calls.load(Ordering::SeqCst), 0);
+
+        writer.state.abort().await.unwrap();
+        assert_eq!(state.abort_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn abandoned_writer_aborts_on_final_drop_from_outside_runtime() {
+        let state = MockWriteState::new();
+        let writer = open_mock_writer(state.clone()).await;
+        writer.state.write(b"hello".to_vec()).await.unwrap();
+        let owner = writer.state.clone();
+
+        std::thread::spawn(move || drop(writer)).join().unwrap();
+        assert_eq!(state.abort_calls.load(Ordering::SeqCst), 0);
+
+        std::thread::spawn(move || drop(owner)).join().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), state.aborted.notified())
+            .await
+            .expect("final owner drop should schedule abort");
+        assert_eq!(state.abort_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn reader_rejects_overlapping_next_and_releases_guard_on_drop() {
+        let op = memory_operator().await;
+        op.write("obj", "0123456789").await.unwrap();
+        let reader = open_reader_inner(&op, "obj".into(), ReadOptions::default())
+            .await
+            .unwrap();
+        let sys = System::default();
+
+        let first = reader.next(sys.clone()).unwrap();
+        let err = reader.next(sys.clone()).unwrap_err();
+        assert!(matches!(err, JsError::Type(_)));
+        drop(first);
+        assert!(reader.next(sys).is_ok());
+    }
+
+    #[tokio::test]
+    async fn reader_handles_short_ranges_empty_objects_and_overflow() {
+        let op = memory_operator().await;
+        op.write("obj", "0123456789").await.unwrap();
+        op.write("empty", "").await.unwrap();
+        let quotas = Quotas::default();
+
+        struct Case {
+            path: &'static str,
+            offset: Option<u64>,
+            length: Option<u64>,
+            expected: &'static [u8],
+        }
+        let cases = [
+            Case {
+                path: "obj",
+                offset: Some(8),
+                length: Some(5),
+                expected: b"89",
+            },
+            Case {
+                path: "obj",
+                offset: Some(20),
+                length: Some(5),
+                expected: b"",
+            },
+            Case {
+                path: "obj",
+                offset: Some(10),
+                length: None,
+                expected: b"",
+            },
+            Case {
+                path: "obj",
+                offset: Some(2),
+                length: Some(0),
+                expected: b"",
+            },
+            Case {
+                path: "empty",
+                offset: None,
+                length: Some(5),
+                expected: b"",
+            },
+        ];
+        for case in cases {
+            let reader = open_reader_inner(
+                &op,
+                case.path.into(),
+                read_options(case.offset, case.length),
+            )
+            .await
+            .unwrap();
+            let mut actual = Vec::new();
+            loop {
+                let chunk = next_reader_chunk(&reader.state, &quotas).await.unwrap();
+                let Some(bytes) = chunk.value else {
+                    break;
+                };
+                actual.extend_from_slice(&bytes);
+            }
+            assert_eq!(
+                actual, case.expected,
+                "{} {:?}/{:?}",
+                case.path, case.offset, case.length
+            );
+            assert_eq!(quotas.held(QUOTA_BYTES), 0);
+        }
+
+        let err = match open_reader_inner(&op, "obj".into(), read_options(Some(u64::MAX), Some(1)))
+            .await
+        {
+            Ok(_) => panic!("offset + length overflow must fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code(), Some("ERR_OUT_OF_RANGE"));
+    }
+
+    #[tokio::test]
+    async fn reader_applies_quota_per_chunk_and_limits_to_length() {
+        let op = memory_operator().await;
+        op.write("large", vec![b'y'; READ_CHUNK_BYTES + 5])
+            .await
+            .unwrap();
+        let quotas = Quotas::default();
+        let reader = open_reader_inner(
+            &op,
+            "large".into(),
+            read_options(Some(1), Some(READ_CHUNK_BYTES as u64 + 2)),
+        )
+        .await
+        .unwrap();
+
+        let first = next_reader_chunk(&reader.state, &quotas).await.unwrap();
+        let value = first.value.clone().unwrap();
+        assert_eq!(value.len(), READ_CHUNK_BYTES);
+        assert_eq!(quotas.held(QUOTA_BYTES), READ_CHUNK_BYTES);
+        drop(first);
+        assert_eq!(quotas.held(QUOTA_BYTES), 0);
+
+        let second = next_reader_chunk(&reader.state, &quotas).await.unwrap();
+        let value = second.value.clone().unwrap();
+        assert_eq!(value.len(), 2);
+        assert_eq!(quotas.held(QUOTA_BYTES), 2);
+        drop(second);
+        assert_eq!(quotas.held(QUOTA_BYTES), 0);
+
+        let end = next_reader_chunk(&reader.state, &quotas).await.unwrap();
+        assert!(end.value.is_none());
     }
 }

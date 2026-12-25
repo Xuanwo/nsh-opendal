@@ -153,7 +153,9 @@ NSH's updater requires `https:` URLs in `nsh.json` and manifests; `UpdaterRouter
 - **No implicit host credentials from JS.** When `OpenDAL.open("s3", ...)` or `OpenDAL.open("r2", ...)` is called from JS, `disable_config_load` and `disable_ec2_metadata` are enabled so JS cannot read host `~/.aws/credentials`, environment variables, or cloud IMDS endpoints.
 - **Local `fs` security note.** `OpenDAL.open("fs", { root })` checks `root` against `capabilities.fs`, but OpenDAL's `services::Fs` performs lexical path confinement and follows symlinks on the host OS. Use NSH's built-in `fs/promises` when strict `cap-std` symlink confinement is required.
 - **Android TLS note.** When packaging an Android release app that uses HTTP-backed OpenDAL services with `rustls-platform-verifier`, ensure the app keeps NSH's `websocket` feature enabled if your NSH version gates Android verifier JNI initialization behind it.
-- **Resource limits.** Single-shot `read` / `readText` calls are capped at 64 MiB (use `openReader` for larger objects), `list` is capped at 10 000 entries, and concurrent operations / in-flight bytes are accounted in the VM's `Quotas`.
+- **Ranges and read limits.** `read` / `readText` accept `{ offset, length }`. An explicit `length` returns up to that many bytes and returns fewer at EOF (empty bytes for `length: 0` or empty objects), while unbounded reads are capped at 64 MiB and reject larger objects with `ERR_FS_FILE_TOO_LARGE` while streaming; use `openReader` for larger objects. Reader chunks are at most 1 MiB, and overlapping `next()` calls reject with a `TypeError`.
+- **Streaming writer lifecycle.** `openWriter` keeps operations sequential. A failed or cancelled `close()` / `abort()` keeps the writer available to retry or abort, and dropping an unclosed writer starts a best-effort background abort when it was opened on a Tokio runtime.
+- **Resource limits.** `list` is capped at 10 000 entries. Concurrent operations and in-flight bytes are accounted in the VM's `Quotas`; byte quotas stay held for `read` / `readText` results and `openReader` chunks until JavaScript takes the result.
 
 ## License
 

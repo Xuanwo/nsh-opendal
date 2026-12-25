@@ -33,7 +33,7 @@ pub use service::{
     available_services, is_service_available, named_operator, register_named, unregister_named,
 };
 pub use storage::{
-    DEFAULT_MAX_LIST_ENTRIES, DEFAULT_MAX_READ_BYTES, Entry, ListOptions, OpenDAL,
+    DEFAULT_MAX_LIST_ENTRIES, DEFAULT_MAX_READ_BYTES, Entry, Holding, ListOptions, OpenDAL,
     PresignedRequest, ReadOptions, Stat, Storage, StorageCapabilities, StorageReader,
     StorageWriter, WriteOptions,
 };

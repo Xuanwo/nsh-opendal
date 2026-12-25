@@ -212,3 +212,75 @@ fn rust_component_uses_opendal_on_nsh_tokio_runtime() {
     app.first_render().unwrap();
     app.wait_for("text:hello rust").unwrap();
 }
+
+#[test]
+fn js_read_ranges_reader_overlap_and_invalid_text() {
+    let mut app = start_js(
+        r#"
+        import { mount, signal, Text, View } from "nsh";
+        import { OpenDAL } from "nsh-opendal";
+
+        const status = signal("running");
+        const decoder = new TextDecoder();
+
+        (async () => {
+          try {
+            const store = OpenDAL.open("memory");
+            const check = (label, actual, expected) => {
+              if (actual !== expected) {
+                throw new Error(label + ": got " + JSON.stringify(actual) + ", want " + JSON.stringify(expected));
+              }
+            };
+
+            await store.writeText("obj", "0123456789");
+            await store.writeText("empty", "");
+
+            check("explicit length", decoder.decode(await store.read("obj", { offset: 2, length: 4 })), "2345");
+            check("short explicit length", decoder.decode(await store.read("obj", { length: 100 })), "0123456789");
+            check("zero length", decoder.decode(await store.read("obj", { length: 0 })), "");
+            check("offset at end", decoder.decode(await store.read("obj", { offset: 10, length: 5 })), "");
+            check("offset beyond end unbounded", decoder.decode(await store.read("obj", { offset: 20 })), "");
+            check("empty object", decoder.decode(await store.read("empty", { length: 5 })), "");
+            check("readText range", await store.readText("obj", { offset: 8, length: 5 }), "89");
+
+            await store.write("bin", new Uint8Array([0xff]));
+            let utf8Code = null;
+            try {
+              await store.readText("bin");
+            } catch (err) {
+              utf8Code = err.code;
+            }
+            if (utf8Code !== "EILSEQ") {
+              throw new Error("expected EILSEQ, got " + utf8Code);
+            }
+
+            const reader = await store.openReader("obj", { offset: 2, length: 4 });
+            const first = reader.next();
+            let overlapName = null;
+            try {
+              await reader.next();
+            } catch (err) {
+              overlapName = err.name;
+            }
+            if (overlapName !== "TypeError") {
+              throw new Error("expected TypeError for overlapping next, got " + overlapName);
+            }
+            check("reader chunk", decoder.decode(await first), "2345");
+            if ((await reader.next()) !== null) {
+              throw new Error("expected reader EOF at explicit length");
+            }
+            await reader.close();
+
+            store.dispose();
+            status.set("ok");
+          } catch (err) {
+            status.set("err:" + (err.code ?? "") + ":" + err.message);
+          }
+        })();
+
+        mount(() => View({ children: Text({ children: () => status() }) }));
+        "#,
+    );
+
+    app.wait_for("text:ok").unwrap();
+}
