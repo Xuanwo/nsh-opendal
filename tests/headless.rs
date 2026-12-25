@@ -212,3 +212,294 @@ fn rust_component_uses_opendal_on_nsh_tokio_runtime() {
     app.first_render().unwrap();
     app.wait_for("text:hello rust").unwrap();
 }
+
+#[cfg(feature = "fs")]
+mod fs_service {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "nsh-opendal-fs-{}-{}-{label}",
+                std::process::id(),
+                NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn js_string(value: &str) -> String {
+        let mut out = String::from("\"");
+        for ch in value.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                _ => out.push(ch),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    fn start_js_with_access(code: &str, data_dir: &Path, capabilities: &str) -> Headless {
+        let bundle = Bundle::source(code.to_owned())
+            .with_capabilities_json(Some(capabilities))
+            .unwrap();
+        let mut config = EngineConfig::new(bundle);
+        config.ui_sets.push(nsh_opendal::registry());
+        config.data_dir = Some(data_dir.to_path_buf());
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app
+    }
+
+    fn app_data(temp: &TempDir) -> PathBuf {
+        let data = temp.path().join("appdata");
+        std::fs::create_dir_all(&data).unwrap();
+        data
+    }
+
+    #[test]
+    fn js_fs_rejects_atomic_write_dir_without_creating_it() {
+        let temp = TempDir::new("atomic");
+        let root = temp.path().join("root");
+        let atomic = temp.path().join("outside-atomic");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let root_json = js_string(root.to_str().unwrap());
+        let atomic_json = js_string(atomic.to_str().unwrap());
+        let capabilities = format!(r#"{{"fs":{{"read":[{root_json}],"write":[{root_json}]}}}}"#);
+        let script = r#"
+        import { mount, signal, Text, View } from "nsh";
+        import { OpenDAL } from "nsh-opendal";
+
+        const status = signal("running");
+        try {
+          const store = OpenDAL.open("fs", {
+            root: __ROOT__,
+            atomic_write_dir: __ATOMIC__,
+          });
+          status.set("opened:" + store.scheme);
+        } catch (err) {
+          status.set((err.code ?? "") + ":" + (err.permission ?? ""));
+        }
+        mount(() => View({ children: Text({ children: () => status() }) }));
+        "#
+        .replace("__ROOT__", &root_json)
+        .replace("__ATOMIC__", &atomic_json);
+
+        let mut app = start_js_with_access(&script, &app_data(&temp), &capabilities);
+        app.wait_for("text:ERR_ACCESS_DENIED:fs").unwrap();
+        assert!(root.is_dir());
+        assert!(!atomic.exists(), "atomic_write_dir must not be created");
+    }
+
+    #[test]
+    fn js_fs_read_only_grant_allows_reads_and_denies_every_mutation() {
+        let temp = TempDir::new("readonly");
+        let root = temp.path().join("root");
+        let nested = root.join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(root.join("hello.txt"), "read only data").unwrap();
+        std::fs::write(nested.join("nested.txt"), "nested").unwrap();
+
+        let root_json = js_string(root.to_str().unwrap());
+        let capabilities = format!(r#"{{"fs":{{"read":[{root_json}]}}}}"#);
+        let script = r#"
+        import { mount, signal, Text, View } from "nsh";
+        import { OpenDAL } from "nsh-opendal";
+
+        const status = signal("running");
+
+        (async () => {
+          try {
+            const store = OpenDAL.open("fs", { root: __ROOT__ });
+            if (store.scheme !== "fs") {
+              throw new Error("unexpected scheme: " + store.scheme);
+            }
+            const caps = store.capabilities();
+            if (caps.write || caps.delete || caps.createDir || caps.copy || caps.rename || caps.presignWrite) {
+              throw new Error("read-only grants must advertise no mutations: " + JSON.stringify(caps));
+            }
+            if (!caps.read || !caps.stat || !caps.list) {
+              throw new Error("read-only grants must keep reads: " + JSON.stringify(caps));
+            }
+
+            const text = await store.readText("hello.txt");
+            if (text !== "read only data") {
+              throw new Error("unexpected text: " + text);
+            }
+            const st = await store.stat("hello.txt");
+            if (!st.isFile || st.contentLength !== 14) {
+              throw new Error("unexpected stat: " + JSON.stringify(st));
+            }
+            if (!(await store.exists("hello.txt"))) {
+              throw new Error("expected hello.txt to exist");
+            }
+            const entries = await store.list("sub/");
+            if (!entries.some((e) => e.name === "nested.txt" && e.isFile)) {
+              throw new Error("unexpected list: " + JSON.stringify(entries));
+            }
+            const reader = await store.openReader("hello.txt");
+            const chunks = [];
+            for (;;) {
+              const chunk = await reader.next();
+              if (chunk === null) break;
+              chunks.push(new TextDecoder().decode(chunk));
+            }
+            await reader.close();
+            if (chunks.join("") !== "read only data") {
+              throw new Error("unexpected stream: " + chunks.join(""));
+            }
+
+            const attempts = [
+              ["write", () => store.write("blocked.bin", new Uint8Array([1, 2, 3]))],
+              ["writeText", () => store.writeText("blocked.txt", "blocked")],
+              ["openWriter", () => store.openWriter("stream.txt")],
+              ["delete", () => store.delete("hello.txt")],
+              ["removeAll", () => store.removeAll("sub/")],
+              ["createDir", () => store.createDir("created")],
+              ["copy", () => store.copy("hello.txt", "copy.txt")],
+              ["rename", () => store.rename("hello.txt", "moved.txt")],
+              ["presignWrite", () => store.presignWrite("new.txt", 60)],
+            ];
+            const wrong = [];
+            for (const [name, attempt] of attempts) {
+              try {
+                await attempt();
+                wrong.push(name + ":resolved");
+              } catch (err) {
+                if (err.code !== "ERR_ACCESS_DENIED" || err.permission !== "fs") {
+                  wrong.push(name + ":" + (err.code ?? "") + ":" + (err.permission ?? ""));
+                }
+              }
+            }
+            if (wrong.length) {
+              throw new Error(wrong.join(","));
+            }
+
+            store.dispose();
+            status.set("ok");
+          } catch (err) {
+            status.set("err:" + (err.code ?? "") + ":" + err.message);
+          }
+        })();
+
+        mount(() => View({ children: Text({ children: () => status() }) }));
+        "#
+        .replace("__ROOT__", &root_json);
+
+        let mut app = start_js_with_access(&script, &app_data(&temp), &capabilities);
+        app.wait_for("text:ok").unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(root.join("hello.txt")).unwrap(),
+            "read only data"
+        );
+        assert_eq!(
+            std::fs::read_to_string(nested.join("nested.txt")).unwrap(),
+            "nested"
+        );
+        let mut entries: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, ["hello.txt", "sub"]);
+    }
+
+    #[test]
+    fn js_fs_read_only_missing_root_is_not_created() {
+        let temp = TempDir::new("missing");
+        let missing = temp.path().join("missing");
+        let root_json = js_string(missing.to_str().unwrap());
+        let capabilities = format!(r#"{{"fs":{{"read":[{root_json}]}}}}"#);
+        let script = r#"
+        import { mount, signal, Text, View } from "nsh";
+        import { OpenDAL } from "nsh-opendal";
+
+        const status = signal("running");
+        try {
+          OpenDAL.open("fs", { root: __ROOT__ });
+          status.set("opened");
+        } catch (err) {
+          status.set("err:" + (err.code ?? ""));
+        }
+        mount(() => View({ children: Text({ children: () => status() }) }));
+        "#
+        .replace("__ROOT__", &root_json);
+
+        let mut app = start_js_with_access(&script, &app_data(&temp), &capabilities);
+        app.wait_for("text:err:ENOENT").unwrap();
+        assert!(!missing.exists(), "read-only root must not be created");
+    }
+
+    #[test]
+    fn js_fs_read_write_grant_writes_and_creates_missing_root() {
+        let temp = TempDir::new("readwrite");
+        let root = temp.path().join("root");
+        let root_json = js_string(root.to_str().unwrap());
+        let capabilities = format!(r#"{{"fs":{{"read":[{root_json}],"write":[{root_json}]}}}}"#);
+        let script = r#"
+        import { mount, signal, Text, View } from "nsh";
+        import { OpenDAL } from "nsh-opendal";
+
+        const status = signal("running");
+
+        (async () => {
+          try {
+            const store = OpenDAL.open("fs", { root: __ROOT__ });
+            const caps = store.capabilities();
+            if (!caps.write || !caps.delete || !caps.createDir || !caps.copy || !caps.rename) {
+              throw new Error("read-write grants must advertise mutations: " + JSON.stringify(caps));
+            }
+            await store.writeText("created.txt", "created");
+            if ((await store.readText("created.txt")) !== "created") {
+              throw new Error("write/read roundtrip failed");
+            }
+            await store.copy("created.txt", "copy.txt");
+            await store.rename("copy.txt", "moved.txt");
+            if (!(await store.exists("moved.txt"))) {
+              throw new Error("move failed");
+            }
+            await store.delete("moved.txt");
+            await store.createDir("dir");
+            await store.removeAll("dir/");
+            store.dispose();
+            status.set("ok");
+          } catch (err) {
+            status.set("err:" + (err.code ?? "") + ":" + err.message);
+          }
+        })();
+
+        mount(() => View({ children: Text({ children: () => status() }) }));
+        "#
+        .replace("__ROOT__", &root_json);
+
+        let mut app = start_js_with_access(&script, &app_data(&temp), &capabilities);
+        app.wait_for("text:ok").unwrap();
+        assert!(root.is_dir());
+        assert_eq!(
+            std::fs::read_to_string(root.join("created.txt")).unwrap(),
+            "created"
+        );
+    }
+}

@@ -217,12 +217,29 @@ pub struct StorageCapabilities {
 #[class]
 pub struct Storage {
     op: Operator,
+    read_only: bool,
 }
 
 impl Storage {
     /// Wraps an existing [`opendal::Operator`] as an NSH `Storage` class.
     pub fn from_operator(op: Operator) -> Self {
-        Self { op }
+        let read_only = op.info().scheme() == "fs" && !op.info().capability().write();
+        Self { op, read_only }
+    }
+
+    fn ensure_writable(&self, syscall: &'static str, path: &str) -> Result<(), JsError> {
+        if !self.read_only {
+            return Ok(());
+        }
+        Err(JsError::access_denied(
+            format!(
+                "`{path}` is not writable: this fs operator was opened with a read-only capabilities.fs grant"
+            ),
+            "fs",
+            path,
+        )
+        .with("syscall", syscall)
+        .with("path", path))
     }
 
     /// Returns a reference to the underlying [`opendal::Operator`].
@@ -328,6 +345,7 @@ impl Storage {
         options: Option<WriteOptions>,
         sys: System,
     ) -> Result<Later<()>, JsError> {
+        self.ensure_writable("write", &path)?;
         let op = self.op.clone();
         let opts = options.unwrap_or_default();
         let pending = take_pending(&sys)?;
@@ -407,6 +425,7 @@ impl Storage {
 
     /// Deletes a single object or empty directory at `path`.
     pub fn delete(&self, path: String, sys: System) -> Result<Later<()>, JsError> {
+        self.ensure_writable("delete", &path)?;
         let op = self.op.clone();
         let pending = take_pending(&sys)?;
         Ok(Later::new(async move {
@@ -419,6 +438,7 @@ impl Storage {
 
     /// Recursively removes `path` and all entries under it.
     pub fn remove_all(&self, path: String, sys: System) -> Result<Later<()>, JsError> {
+        self.ensure_writable("removeAll", &path)?;
         let op = self.op.clone();
         let pending = take_pending(&sys)?;
         Ok(Later::new(async move {
@@ -433,6 +453,7 @@ impl Storage {
     /// Creates a directory marker at `path` (a trailing `/` is appended if
     /// missing).
     pub fn create_dir(&self, path: String, sys: System) -> Result<Later<()>, JsError> {
+        self.ensure_writable("createDir", &path)?;
         let op = self.op.clone();
         let dir_path = if path.ends_with('/') {
             path
@@ -450,6 +471,7 @@ impl Storage {
 
     /// Copies an object from `from` to `to`.
     pub fn copy(&self, from: String, to: String, sys: System) -> Result<Later<()>, JsError> {
+        self.ensure_writable("copy", &to)?;
         let op = self.op.clone();
         let pending = take_pending(&sys)?;
         Ok(Later::new(async move {
@@ -463,6 +485,7 @@ impl Storage {
 
     /// Renames (moves) an object from `from` to `to`.
     pub fn rename(&self, from: String, to: String, sys: System) -> Result<Later<()>, JsError> {
+        self.ensure_writable("rename", &to)?;
         let op = self.op.clone();
         let pending = take_pending(&sys)?;
         Ok(Later::new(async move {
@@ -513,6 +536,7 @@ impl Storage {
             )
             .with_code("ERR_OUT_OF_RANGE"));
         }
+        self.ensure_writable("presignWrite", &path)?;
         let op = self.op.clone();
         let pending = take_pending(&sys)?;
         Ok(Later::new::<JsError>(async move {
@@ -579,6 +603,7 @@ impl Storage {
         options: Option<WriteOptions>,
         sys: System,
     ) -> Result<Later<StorageWriter>, JsError> {
+        self.ensure_writable("openWriter", &path)?;
         let op = self.op.clone();
         let opts = options.unwrap_or_default();
         let pending = take_pending(&sys)?;
