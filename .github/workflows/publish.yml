@@ -46,12 +46,37 @@ jobs:
           fi
           echo "VERSION=${version}" >> "$GITHUB_ENV"
 
-      - name: Skip if version is already on crates.io
+      - name: Check whether the version is already on crates.io
+        env:
+          CRATES_IO_USER_AGENT: Xuanwo/nsh-opendal publish workflow
         run: |
-          status="$(curl -s -o /dev/null -w '%{http_code}' -A 'Xuanwo/nsh-opendal publish workflow' "https://crates.io/api/v1/crates/nsh-opendal/${VERSION}")"
-          if [ "$status" = "200" ]; then
+          set -euo pipefail
+          url="https://crates.io/api/v1/crates/nsh-opendal/${VERSION}"
+          status=""
+          for attempt in 1 2 3 4 5; do
+            if status="$(curl -sS --connect-timeout 15 --max-time 60 -o /dev/null -w '%{http_code}' -A "$CRATES_IO_USER_AGENT" "$url")"; then
+              if [ "${status}" = "200" ] || [ "${status}" = "404" ]; then
+                break
+              fi
+              echo "attempt ${attempt}: crates.io returned HTTP ${status} for ${url}" >&2
+            else
+              status=""
+              echo "attempt ${attempt}: request to ${url} failed" >&2
+            fi
+            if [ "${attempt}" = "5" ]; then
+              echo "unable to determine whether nsh-opendal ${VERSION} is published; refusing to publish" >&2
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
+          if [ "${status}" = "200" ]; then
             echo "nsh-opendal ${VERSION} is already published on crates.io"
             echo "ALREADY_PUBLISHED=true" >> "$GITHUB_ENV"
+          elif [ "${status}" = "404" ]; then
+            echo "nsh-opendal ${VERSION} is not published on crates.io yet"
+          else
+            echo "unexpected crates.io status ${status} for ${url}" >&2
+            exit 1
           fi
 
       # Pinned to v1.0.6. This job mints the crates.io token, so it does not follow the moving v1 branch.
@@ -67,6 +92,49 @@ jobs:
         run: cargo publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+      - name: Verify the published crate matches the tagged commit
+        env:
+          CRATES_IO_USER_AGENT: Xuanwo/nsh-opendal publish workflow
+        run: |
+          set -euo pipefail
+          api_url="https://crates.io/api/v1/crates/nsh-opendal/${VERSION}"
+          download_url="https://crates.io/api/v1/crates/nsh-opendal/${VERSION}/download"
+          workdir="$(mktemp -d)"
+          trap 'rm -rf "$workdir"' EXIT
+          for attempt in $(seq 1 20); do
+            status=""
+            if status="$(curl -sS --connect-timeout 15 --max-time 60 -o /dev/null -w '%{http_code}' -A "$CRATES_IO_USER_AGENT" "$api_url")" &&
+              [ "${status}" = "200" ] &&
+              curl -fsSL --connect-timeout 15 --max-time 120 -A "$CRATES_IO_USER_AGENT" -o "$workdir/nsh-opendal-${VERSION}.crate" "$download_url"; then
+              if ! tar -xOzf "$workdir/nsh-opendal-${VERSION}.crate" "nsh-opendal-${VERSION}/.cargo_vcs_info.json" > "$workdir/vcs.json" 2>/dev/null; then
+                echo "downloaded nsh-opendal ${VERSION} has no readable .cargo_vcs_info.json" >&2
+                exit 1
+              fi
+              published_sha="$(jq -r '.git.sha1 // empty' "$workdir/vcs.json" 2>/dev/null || true)"
+              if [ -z "${published_sha}" ]; then
+                echo "published nsh-opendal ${VERSION} has no git.sha1 in .cargo_vcs_info.json" >&2
+                exit 1
+              fi
+              if [ "${published_sha}" != "${GITHUB_SHA}" ]; then
+                echo "published nsh-opendal ${VERSION} is from ${published_sha}, not tagged commit ${GITHUB_SHA}" >&2
+                exit 1
+              fi
+              echo "verified nsh-opendal ${VERSION} from ${published_sha} on crates.io"
+              exit 0
+            fi
+            case "${status}" in
+              404) echo "attempt ${attempt}: nsh-opendal ${VERSION} is not visible on crates.io yet" >&2 ;;
+              "") echo "attempt ${attempt}: failed to query or download nsh-opendal ${VERSION} from crates.io" >&2 ;;
+              200) echo "attempt ${attempt}: failed to download nsh-opendal ${VERSION} from crates.io" >&2 ;;
+              *) echo "attempt ${attempt}: crates.io returned HTTP ${status} for ${api_url}" >&2 ;;
+            esac
+            if [ "${attempt}" = "20" ]; then
+              echo "could not verify nsh-opendal ${VERSION} on crates.io; refusing to release" >&2
+              exit 1
+            fi
+            sleep 15
+          done
 
   github-release:
     needs: publish
