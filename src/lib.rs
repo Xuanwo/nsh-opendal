@@ -22,6 +22,15 @@
 //! that explicitly opt into `NamedTransport::HostSingleHop` preserve a trusted
 //! host-configured single-hop transport and wrap it with those per-VM checks.
 
+#[cfg(any(
+    feature = "s3",
+    feature = "r2",
+    feature = "oss",
+    feature = "gcs",
+    feature = "azblob",
+    feature = "gdrive"
+))]
+mod cloud;
 mod error;
 mod fs;
 mod service;

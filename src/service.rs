@@ -225,8 +225,10 @@ pub(crate) fn ensure_opendal_initialized() {
 ///
 /// - Refuses schemes not compiled into this build with
 ///   `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`.
-/// - For S3-compatible services, disables implicit environment / config file /
-///   EC2 metadata credential loading so untrusted JS cannot read host secrets.
+/// - For cloud services, constructs typed OpenDAL builders with explicit
+///   inline credentials or anonymous access only; host environment variables,
+///   local credential files, metadata endpoints, and external CLI tools are
+///   never consulted.
 /// - For `fs`, authorizes `root` against `capabilities.fs` (read required,
 ///   write optional), rejects `atomic_write_dir`, and enforces read-only
 ///   grants at the service boundary and in `Storage` mutation methods.
@@ -250,19 +252,23 @@ pub(crate) fn open_from_js(
 
     ensure_opendal_initialized();
 
+    #[cfg(any(
+        feature = "s3",
+        feature = "r2",
+        feature = "oss",
+        feature = "gcs",
+        feature = "azblob",
+        feature = "gdrive"
+    ))]
+    if let Some(result) = crate::cloud::open(&scheme, &config) {
+        let op = result?;
+        return attach_vm_transport(op, sys);
+    }
+
     let mut cfg = config;
     let mut read_only_fs = false;
-    match scheme.as_str() {
-        "s3" | "r2" => {
-            // Prevent JS from implicitly reading host ~/.aws/credentials,
-            // process environment variables, or cloud IMDS endpoints.
-            cfg.insert("disable_config_load".into(), "true".into());
-            cfg.insert("disable_ec2_metadata".into(), "true".into());
-        }
-        "fs" => {
-            read_only_fs = crate::fs::validate_fs_root(&mut cfg, sys)?;
-        }
-        _ => {}
+    if scheme == "fs" {
+        read_only_fs = crate::fs::validate_fs_root(&mut cfg, sys)?;
     }
 
     let op = Operator::via_iter(scheme.as_str(), cfg)
