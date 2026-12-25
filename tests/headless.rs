@@ -3,18 +3,38 @@
 
 #![cfg(feature = "memory")]
 
-use nsh_core::{element::Root, prelude::*};
+use nsh_core::{
+    element::{EngineContext, Root},
+    prelude::*,
+};
 use nsh_engine::{Bundle, EngineConfig};
-use nsh_opendal::{opendal, register_named, unregister_named};
+use nsh_opendal::{NamedOperators, opendal, register_named, unregister_named};
 use nsh_testing::Headless;
 
 fn start_js(code: &str) -> Headless {
+    start_js_with_context(code, EngineContext::default())
+}
+
+fn start_js_with_context(code: &str, context: EngineContext) -> Headless {
     let bundle = Bundle::source(code.to_owned());
     let mut config = EngineConfig::new(bundle);
     config.ui_sets.push(nsh_opendal::registry());
+    config.context = context;
     let mut app = Headless::start(config).unwrap();
     app.first_render().unwrap();
     app
+}
+
+fn memory_operator_with(value: &str) -> opendal::Operator {
+    opendal::install_default();
+    let op = opendal::Operator::via_iter("memory", std::iter::empty::<(String, String)>()).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(op.write("value.txt", value.to_owned()))
+        .unwrap();
+    op
 }
 
 #[test]
@@ -190,6 +210,65 @@ fn js_error_codes_and_named_operator() {
 
     app.wait_for("text:ok").unwrap();
     assert!(unregister_named("host-shared").is_some());
+}
+
+#[test]
+fn named_operators_are_isolated_per_engine() {
+    let first = NamedOperators::new();
+    let second = NamedOperators::new();
+    first.register("profile", memory_operator_with("first-engine"));
+    second.register("profile", memory_operator_with("second-engine"));
+
+    let code = r#"
+        import { mount, signal, Text, View } from "nsh";
+        import { OpenDAL } from "nsh-opendal";
+
+        const status = signal("running");
+
+        (async () => {
+          try {
+            const storage = OpenDAL.named("profile");
+            const value = await storage.readText("value.txt");
+            storage.dispose();
+            status.set(value);
+          } catch (err) {
+            status.set("err:" + (err.code ?? "") + ":" + err.message);
+          }
+        })();
+
+        mount(() => View({ children: Text({ children: () => status() }) }));
+        "#;
+
+    let mut first_app = start_js_with_context(code, EngineContext::default().with(first));
+    let mut second_app = start_js_with_context(code, EngineContext::default().with(second));
+    first_app.wait_for("text:first-engine").unwrap();
+    second_app.wait_for("text:second-engine").unwrap();
+}
+
+#[test]
+fn engine_scoped_named_operators_do_not_fall_back_to_global() {
+    register_named("global-only", memory_operator_with("global"));
+    let mut app = start_js_with_context(
+        r#"
+        import { mount, signal, Text, View } from "nsh";
+        import { OpenDAL } from "nsh-opendal";
+
+        const status = signal("running");
+
+        try {
+          OpenDAL.named("global-only");
+          status.set("unexpected");
+        } catch (err) {
+          status.set(err.code ?? "missing-code");
+        }
+
+        mount(() => View({ children: Text({ children: () => status() }) }));
+        "#,
+        EngineContext::default().with(NamedOperators::new()),
+    );
+
+    app.wait_for("text:ENOENT").unwrap();
+    assert!(unregister_named("global-only").is_some());
 }
 
 #[component]

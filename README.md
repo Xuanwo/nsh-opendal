@@ -125,6 +125,20 @@ const uploads = OpenDAL.named("uploads");
 const data = await uploads.read("reports/q4.pdf");
 ```
 
+In a process running multiple NSH engines, inject a `NamedOperators` scope per engine through the engine context instead of relying on the process-wide table:
+
+```rust
+use nsh_core::element::EngineContext;
+use nsh_opendal::NamedOperators;
+
+let named = NamedOperators::new();
+named.register("uploads", op);
+let context = EngineContext::default().with(named);
+// Pass `context` via EngineConfig::context for that engine.
+```
+
+When an engine has a scoped `NamedOperators`, `OpenDAL.named` reads only that scope and never falls back to `register_named`'s process-wide table. Engines without a scope keep using the process-wide table.
+
 ## Private OTA and extension updates (`updater` feature)
 
 Enable the `updater` feature to serve NSH's `nsh/updater` downloads (app archives, APKs, OTA `.nshpkg`, extension `.nshpkg`, delta patches, manifests, and signatures) from a private OpenDAL backend while keeping NSH's Ed25519 signature and SHA-256 verification intact:
@@ -149,7 +163,8 @@ NSH's updater requires `https:` URLs in `nsh.json` and manifests; `UpdaterRouter
 
 ## Good to know
 
-- **Network capabilities are enforced per VM.** Every HTTP request and every redirect hop (up to 20 hops, refusing `https` to `http` downgrades and stripping `Authorization`/`Cookie`/`Proxy-Authorization` across origins) is checked against `capabilities.network`.
+- **Network capabilities are enforced per VM.** Every HTTP request and every redirect hop (up to 20 hops) is checked against `capabilities.network`. Redirects refuse `https` to `http` downgrades, strip all sensitive headers and `Host` across origins while preserving header sensitivity, and strip entity headers when `POST` or `303` redirects downgrade to `GET`. Network denials and host `RefuseConnections` failures surface as typed NSH errors (`ERR_ACCESS_DENIED` with `permission: "network"` and `resource`, or the host's original `JsError`). JS-opened transports share one `reqwest::Client` connection pool across VMs (each hop still checks its own VM's policy; dedicated timeout clients are the exception), with default 30-second connect and 60-second idle read timeouts.
+- **Named storages keep their host HTTP transport.** `OpenDAL.named` preserves the HTTP transport already configured on the operator's `OperationContext` (proxy, mTLS, or a custom transport) and wraps it with per-VM network checks on every hop. A wrapped host transport must return `3xx` redirect responses instead of following them internally, so NSH can authorize, strip credentials, and replay each hop. If a transport follows a redirect internally and returns OpenDAL's `HttpRedirect` extension, the wrapper refuses the response because intermediate hops could not be checked.
 - **No implicit host credentials from JS.** When `OpenDAL.open("s3", ...)` or `OpenDAL.open("r2", ...)` is called from JS, `disable_config_load` and `disable_ec2_metadata` are enabled so JS cannot read host `~/.aws/credentials`, environment variables, or cloud IMDS endpoints.
 - **Local `fs` security note.** `OpenDAL.open("fs", { root })` checks `root` against `capabilities.fs`, but OpenDAL's `services::Fs` performs lexical path confinement and follows symlinks on the host OS. Use NSH's built-in `fs/promises` when strict `cap-std` symlink confinement is required.
 - **Android TLS note.** When packaging an Android release app that uses HTTP-backed OpenDAL services with `rustls-platform-verifier`, ensure the app keeps NSH's `websocket` feature enabled if your NSH version gates Android verifier JNI initialization behind it.

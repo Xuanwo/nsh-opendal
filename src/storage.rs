@@ -71,9 +71,14 @@ impl OpenDAL {
     }
 
     /// Opens a storage operator previously registered by the Rust host via
-    /// `nsh_opendal::register_named(name, operator)`.
+    /// `nsh_opendal::register_named(name, operator)`, or in the current
+    /// engine's `NamedOperators` scope when one was injected through the
+    /// engine context.
     ///
-    /// Rejects with `ENOENT` if no operator is registered under `name`.
+    /// The operator's host-configured HTTP transport (proxy, mTLS, or custom
+    /// transport) is preserved and wrapped with this VM's per-hop
+    /// `capabilities.network` checks. Rejects with `ENOENT` if no operator is
+    /// registered under `name` in the applicable scope.
     pub fn named(name: String, sys: System) -> Result<Storage, JsError> {
         let Some(op) = service::named_operator(&name) else {
             return Err(
@@ -81,7 +86,7 @@ impl OpenDAL {
                     .with_code("ENOENT"),
             );
         };
-        let op = service::attach_vm_transport(op, &sys)?;
+        let op = service::attach_named_transport(op, &sys)?;
         Ok(Storage::from_operator(op))
     }
 }
