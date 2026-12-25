@@ -71,17 +71,31 @@ impl OpenDAL {
     }
 
     /// Opens a storage operator previously registered by the Rust host via
-    /// `nsh_opendal::register_named(name, operator)`.
+    /// `nsh_opendal::register_named(name, operator)` /
+    /// [`register_named_with`](crate::register_named_with), or in the current
+    /// engine's `NamedOperators` scope when one was injected through the
+    /// engine context.
     ///
-    /// Rejects with `ENOENT` if no operator is registered under `name`.
+    /// Default registrations use the built-in per-VM NSH HTTP client with
+    /// manual redirects and per-hop checks, ignoring any transport on the
+    /// operator's base context. Registrations explicitly opting into
+    /// `NamedTransport::HostSingleHop` preserve their trusted host-configured
+    /// HTTP transport (proxy, mTLS, or custom) and wrap it with this VM's
+    /// per-hop `capabilities.network` checks. In builds without `http-client`,
+    /// JS named HTTP requests are denied while local services and the stored
+    /// Rust host operator remain usable. Rejects with `ENOENT` if no operator
+    /// is registered under `name` in the applicable scope.
     pub fn named(name: String, sys: System) -> Result<Storage, JsError> {
-        let Some(op) = service::named_operator(&name) else {
+        let Some((op, transport)) = service::named_registration(&name) else {
             return Err(
                 JsError::Error(format!("no registered OpenDAL operator named `{name}`"))
                     .with_code("ENOENT"),
             );
         };
-        let op = service::attach_vm_transport(op, &sys)?;
+        let op = match transport {
+            service::NamedTransport::BuiltIn => service::attach_vm_transport(op, &sys)?,
+            service::NamedTransport::HostSingleHop => service::attach_host_transport(op, &sys)?,
+        };
         Ok(Storage::from_operator(op))
     }
 }

@@ -11,12 +11,16 @@
 //!   so cloud credentials never enter JavaScript.
 //! - **From Rust**: construct any [`opendal::Operator`], wrap it with
 //!   [`Storage::from_operator`], register named operators with
-//!   [`register_named`], or enable the `updater` feature to serve private NSH
-//!   OTA and extension updates from OpenDAL via [`updater::UpdaterRouter`].
+//!   [`register_named`] or per-engine [`NamedOperators`], or enable the
+//!   `updater` feature to serve private NSH OTA and extension updates from
+//!   OpenDAL via [`updater::UpdaterRouter`].
 //!
 //! All outbound HTTP requests issued by `OpenDAL.open(...)` or
 //! `OpenDAL.named(...)` go through a per-VM HTTP transport that enforces NSH's
-//! `capabilities.network` grants on every request and redirect hop.
+//! `capabilities.network` grants on every request and redirect hop. Named
+//! operators use the built-in per-VM NSH HTTP client by default; registrations
+//! that explicitly opt into `NamedTransport::HostSingleHop` preserve a trusted
+//! host-configured single-hop transport and wrap it with those per-VM checks.
 
 mod error;
 mod fs;
@@ -31,7 +35,8 @@ use nsh_core::prelude::*;
 
 pub use opendal;
 pub use service::{
-    available_services, is_service_available, named_operator, register_named, unregister_named,
+    NamedOperators, NamedTransport, available_services, is_service_available, named_operator,
+    register_named, register_named_with, unregister_named,
 };
 pub use storage::{
     DEFAULT_MAX_LIST_ENTRIES, DEFAULT_MAX_READ_BYTES, Entry, ListOptions, OpenDAL,
