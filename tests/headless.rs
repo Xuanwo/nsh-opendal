@@ -192,6 +192,45 @@ fn js_error_codes_and_named_operator() {
     assert!(unregister_named("host-shared").is_some());
 }
 
+#[cfg(feature = "r2")]
+#[test]
+fn js_open_r2_accepts_valid_configuration() {
+    let mut app = start_js(
+        r#"
+        import { mount, signal, Text, View } from "nsh";
+        import { OpenDAL } from "nsh-opendal";
+
+        const status = signal("running");
+
+        (async () => {
+          try {
+            const store = OpenDAL.open("r2", {
+              bucket: "example-bucket",
+              account_id: "example-account",
+              access_key_id: "example-r2-access-key",
+              secret_access_key: "example-r2-secret-key",
+            });
+            if (store.scheme !== "r2") {
+              throw new Error("unexpected scheme: " + store.scheme);
+            }
+            const signed = await store.presignRead("hello.txt", 60);
+            if (!signed.url.includes("example-r2-access-key")) {
+              throw new Error("unexpected presigned url: " + signed.url);
+            }
+            store.dispose();
+            status.set("ok");
+          } catch (err) {
+            status.set("err:" + (err.code ?? "") + ":" + err.message);
+          }
+        })();
+
+        mount(() => View({ children: Text({ children: () => status() }) }));
+        "#,
+    );
+
+    app.wait_for("text:ok").unwrap();
+}
+
 #[component]
 fn RustStorageDemo() -> impl IntoElement {
     let result = signal(String::from("idle"));

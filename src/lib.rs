@@ -18,6 +18,15 @@
 //! `OpenDAL.named(...)` go through a per-VM HTTP transport that enforces NSH's
 //! `capabilities.network` grants on every request and redirect hop.
 
+#[cfg(any(
+    feature = "s3",
+    feature = "r2",
+    feature = "oss",
+    feature = "gcs",
+    feature = "azblob",
+    feature = "gdrive"
+))]
+mod cloud;
 mod error;
 mod service;
 mod storage;

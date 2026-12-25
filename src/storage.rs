@@ -59,8 +59,11 @@ impl OpenDAL {
     /// Opens a storage operator for `scheme` with optional key-value `config`.
     ///
     /// Outbound HTTP requests enforce the app's `capabilities.network` grants
-    /// on every request and redirect hop. For S3-compatible services, implicit
-    /// host environment and EC2 metadata credential loading is disabled.
+    /// on every request and redirect hop. Cloud services use only explicit
+    /// inline credentials or anonymous access; host environment variables,
+    /// local credential files, metadata endpoints, and external CLI tools are
+    /// never read. Host-managed credentials should be registered as named
+    /// operators from Rust and opened with [`OpenDAL::named`].
     pub fn open(
         scheme: String,
         config: Option<BTreeMap<String, String>>,
