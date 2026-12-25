@@ -23,6 +23,7 @@
 //! host-configured single-hop transport and wrap it with those per-VM checks.
 
 mod error;
+mod fs;
 mod service;
 mod storage;
 #[cfg(feature = "http-client")]
