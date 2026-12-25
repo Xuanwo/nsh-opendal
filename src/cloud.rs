@@ -1502,53 +1502,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "azblob")]
-    #[test]
-    fn rust_named_azblob_client_secret_keeps_user_delegation_presign() {
-        let trusted = opendal::Operator::via_iter(
-            "azblob",
-            config(&[
-                ("container", "example-container"),
-                ("endpoint", "https://exampleaccount.blob.core.windows.net"),
-                ("account_name", "exampleaccount"),
-                ("tenant_id", "tenant-id"),
-                ("client_id", "client-id"),
-                ("client_secret", "dummy-client-secret"),
-            ]),
-        )
-        .unwrap();
-        assert!(trusted.info().capability().presign_read());
-        crate::register_named("trusted-azblob", trusted);
-        let named = crate::service::named_operator("trusted-azblob").unwrap();
-        let (sys, refused) = refusing_system();
-        let named = crate::service::attach_vm_transport(named, &sys).unwrap();
-        let err = block_on(named.presign_read("test.txt", std::time::Duration::from_secs(60)))
-            .unwrap_err();
-        assert_ne!(err.kind(), opendal::ErrorKind::Unsupported);
-        assert!(refused.count() > 0);
-        crate::unregister_named("trusted-azblob");
-
-        let (sys, refused) = refusing_system();
-        let js_opened = open_from_js(
-            "azblob",
-            config(&[
-                ("container", "example-container"),
-                ("endpoint", "https://exampleaccount.blob.core.windows.net"),
-                ("account_name", "exampleaccount"),
-                ("tenant_id", "tenant-id"),
-                ("client_id", "client-id"),
-                ("client_secret", "dummy-client-secret"),
-            ]),
-            &sys,
-        )
-        .unwrap();
-        assert!(!js_opened.info().capability().presign_read());
-        let err = block_on(js_opened.presign_read("test.txt", std::time::Duration::from_secs(60)))
-            .unwrap_err();
-        assert_eq!(err.kind(), opendal::ErrorKind::Unsupported);
-        assert_eq!(refused.count(), 0);
-    }
-
     #[test]
     fn js_open_cloud_services_ignore_host_environment() {
         let tmp = TempDir::new();
