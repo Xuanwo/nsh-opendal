@@ -161,6 +161,61 @@ where
     }
 }
 
+#[cfg(any(feature = "gcs", feature = "azblob"))]
+struct ExplicitProviderChain<C> {
+    providers: Vec<Box<dyn opendal::reqsign_core::ProvideCredentialDyn<Credential = C>>>,
+}
+
+#[cfg(any(feature = "gcs", feature = "azblob"))]
+impl<C> fmt::Debug for ExplicitProviderChain<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExplicitProviderChain")
+            .field("providers_count", &self.providers.len())
+            .finish()
+    }
+}
+
+#[cfg(any(feature = "gcs", feature = "azblob"))]
+impl<C> ExplicitProviderChain<C>
+where
+    C: Send + Sync + Unpin + 'static,
+{
+    fn new() -> Self {
+        Self {
+            providers: Vec::new(),
+        }
+    }
+
+    fn push(mut self, provider: impl ProvideCredential<Credential = C> + 'static) -> Self {
+        self.providers.push(Box::new(provider));
+        self
+    }
+
+    fn push_front(mut self, provider: impl ProvideCredential<Credential = C> + 'static) -> Self {
+        self.providers.insert(0, Box::new(provider));
+        self
+    }
+}
+
+#[cfg(any(feature = "gcs", feature = "azblob"))]
+impl<C> ProvideCredential for ExplicitProviderChain<C>
+where
+    C: Send + Sync + Unpin + 'static,
+{
+    type Credential = C;
+
+    async fn provide_credential(&self, ctx: &Context) -> ReqsignResult<Option<Self::Credential>> {
+        for provider in &self.providers {
+            match provider.provide_credential_dyn(ctx).await {
+                Ok(Some(credential)) => return Ok(Some(credential)),
+                Ok(None) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(None)
+    }
+}
+
 #[cfg(any(feature = "gcs", feature = "gdrive"))]
 fn explicit_google_credential(
     credential: &str,
@@ -505,12 +560,7 @@ fn open_r2(cfg: &BTreeMap<String, String>) -> Result<Operator, JsError> {
             ));
         }
     };
-    validate_r2_endpoint(&base_endpoint)?;
-    if matches!(r2.bucket.as_str(), "." | "..") {
-        return Err(config_invalid(
-            "OpenDAL.open(\"r2\"): `bucket` cannot be a dot segment",
-        ));
-    }
+    let builder_endpoint = r2_builder_endpoint(&base_endpoint, &r2.bucket)?;
 
     let provider = match (
         r2.access_key_id.as_deref(),
@@ -539,7 +589,7 @@ fn open_r2(cfg: &BTreeMap<String, String>) -> Result<Operator, JsError> {
 
     let mut builder = S3::default()
         .bucket(&r2.bucket)
-        .endpoint(&base_endpoint)
+        .endpoint(&builder_endpoint)
         .region("auto")
         .disable_config_load()
         .disable_ec2_metadata()
@@ -552,14 +602,14 @@ fn open_r2(cfg: &BTreeMap<String, String>) -> Result<Operator, JsError> {
 }
 
 #[cfg(feature = "r2")]
-fn validate_r2_endpoint(endpoint: &str) -> Result<(), JsError> {
+fn r2_builder_endpoint(base_endpoint: &str, bucket: &str) -> Result<String, JsError> {
     let invalid = || {
         config_invalid(
             "OpenDAL.open(\"r2\"): `endpoint` must be an HTTP(S) base URL without credentials, a query, or a fragment",
         )
     };
-    let (_, authority_and_path) = endpoint.split_once("://").ok_or_else(invalid)?;
-    let url = url::Url::parse(endpoint).map_err(|_| invalid())?;
+    let (_, authority_and_path) = base_endpoint.split_once("://").ok_or_else(invalid)?;
+    let mut url = url::Url::parse(base_endpoint).map_err(|_| invalid())?;
     if authority_and_path.starts_with(['/', '\\'])
         || !matches!(url.scheme(), "http" | "https")
         || !url.has_host()
@@ -570,7 +620,30 @@ fn validate_r2_endpoint(endpoint: &str) -> Result<(), JsError> {
     {
         return Err(invalid());
     }
-    Ok(())
+    if matches!(bucket, "." | "..") {
+        return Err(config_invalid(
+            "OpenDAL.open(\"r2\"): `bucket` cannot be a dot segment",
+        ));
+    }
+    let base = url.as_str().trim_end_matches('/').to_owned();
+    url.path_segments_mut()
+        .map_err(|_| invalid())?
+        .pop_if_empty()
+        .push(bucket);
+    let desired = url.as_str().trim_end_matches('/').to_owned();
+    if desired != format!("{base}/{bucket}") {
+        return Err(config_invalid(
+            "OpenDAL.open(\"r2\"): `bucket` must not require path escaping",
+        ));
+    }
+    // `opendal-service-s3` strips one leading `//<bucket>.` occurrence from
+    // the configured endpoint before appending `/<bucket>`. Double each such
+    // occurrence so that strip becomes an identity operation and the resolved
+    // R2 endpoint and bucket path stay exact, including when the endpoint host
+    // label equals the bucket name.
+    let needle = format!("//{bucket}.");
+    let replacement = format!("//{bucket}.{bucket}.");
+    Ok(base.replace(&needle, &replacement))
 }
 
 #[cfg(feature = "oss")]
@@ -665,7 +738,6 @@ fn open_oss(cfg: &BTreeMap<String, String>) -> Result<Operator, JsError> {
 #[cfg(feature = "gcs")]
 #[allow(deprecated)]
 fn open_gcs(cfg: &BTreeMap<String, String>) -> Result<Operator, JsError> {
-    use opendal::reqsign_core::ProvideCredentialChain;
     use opendal::services::GcsConfig;
     use opendal::services::reqsign_google::{Credential, TokenCredentialProvider};
 
@@ -716,7 +788,7 @@ fn open_gcs(cfg: &BTreeMap<String, String>) -> Result<Operator, JsError> {
             .transpose()?;
         match (token_provider, credential_provider) {
             (Some(token), Some(credential)) => builder.credential_provider(
-                ProvideCredentialChain::<Credential>::new()
+                ExplicitProviderChain::<Credential>::new()
                     .push(token)
                     .push(credential),
             ),
@@ -797,7 +869,6 @@ fn open_gdrive(cfg: &BTreeMap<String, String>) -> Result<Operator, JsError> {
 
 #[cfg(feature = "azblob")]
 fn open_azblob(cfg: &BTreeMap<String, String>) -> Result<Operator, JsError> {
-    use opendal::reqsign_core::ProvideCredentialChain;
     use opendal::services::AzblobConfig;
     use opendal::services::reqsign_azure_storage::{
         ClientSecretCredentialProvider, Credential, StaticCredentialProvider,
@@ -873,7 +944,7 @@ fn open_azblob(cfg: &BTreeMap<String, String>) -> Result<Operator, JsError> {
             .skip_signature()
             .credential_provider(NoCredentials::<Credential>::new())
     } else {
-        let mut providers = ProvideCredentialChain::<Credential>::new();
+        let mut providers = ExplicitProviderChain::<Credential>::new();
         let mut provider_count = 0usize;
         if let Some(settings) = client_secret_settings {
             providers = providers.push(IsolatedProvider(
@@ -1002,15 +1073,26 @@ mod tests {
     }
 
     fn refusing_system() -> (System, Refused) {
+        refusing_system_with(JsError::Error("connection refused by test fixture".into()))
+    }
+
+    fn refusing_system_with(refusal: JsError) -> (System, Refused) {
         let refused = Refused::default();
         let counter = refused.clone();
         let mut sys = test_system();
         sys.refuse_connections = Some(Arc::new(move |url| {
             counter.count.fetch_add(1, Ordering::SeqCst);
             counter.urls.lock().unwrap().push(url.to_owned());
-            JsError::Error("connection refused by test fixture".into())
+            refusal.clone()
         }));
         (sys, refused)
+    }
+
+    fn vm_denial_fixture() -> JsError {
+        JsError::Error("vm network capability denied".into())
+            .with_code("ERR_TEST_VM_DENIED")
+            .with("permission", "network")
+            .with("resource", "fixture")
     }
 
     struct TempDir(PathBuf);
@@ -1189,6 +1271,50 @@ mod tests {
         assert_eq!(err.code(), Some("EINVAL"));
     }
 
+    #[cfg(feature = "r2")]
+    #[test]
+    fn open_r2_preserves_endpoint_host_and_bucket_path_when_host_matches_bucket() {
+        let sys = test_system();
+        let op = open_from_js(
+            "r2",
+            config(&[
+                ("bucket", "assets"),
+                ("endpoint", "https://assets.example.com"),
+                ("access_key_id", "explicit-r2-ak"),
+                ("secret_access_key", "explicit-r2-sk"),
+            ]),
+            &sys,
+        )
+        .unwrap();
+        let req = block_on(op.presign_read("nested/test.txt", std::time::Duration::from_secs(60)))
+            .unwrap();
+        let uri = url::Url::parse(&req.uri().to_string()).unwrap();
+        assert_eq!(uri.host_str(), Some("assets.example.com"));
+        assert_eq!(uri.path(), "/assets/nested/test.txt");
+
+        // Exercise real S3 dispatch against a local fixture where the endpoint's
+        // leading host label equals the bucket name.
+        let server = LocalServer::start();
+        let endpoint = server.url();
+        let op = open_from_js(
+            "r2",
+            config(&[
+                ("bucket", "127"),
+                ("endpoint", &endpoint),
+                ("access_key_id", "explicit-r2-ak"),
+                ("secret_access_key", "explicit-r2-sk"),
+            ]),
+            &sys,
+        )
+        .unwrap();
+        let data = block_on(op.read("test.txt")).unwrap();
+        assert_eq!(data.to_vec(), b"ok");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].target, "/127/test.txt");
+    }
+
     #[cfg(feature = "s3")]
     #[test]
     fn open_s3_rejects_host_managed_auth_options() {
@@ -1219,7 +1345,7 @@ mod tests {
     #[cfg(feature = "s3")]
     #[test]
     fn open_s3_preserves_explicit_static_role_arn() {
-        let (sys, refused) = refusing_system();
+        let (sys, refused) = refusing_system_with(vm_denial_fixture());
         let op = open_from_js(
             "s3",
             config(&[
@@ -1235,6 +1361,9 @@ mod tests {
             &sys,
         )
         .unwrap();
+        // reqsign-aws-core's AssumeRoleOperation discards the transport error
+        // source, so this upstream boundary fails closed as a generic signing
+        // error; the README documents the typed-error limitation.
         assert!(block_on(op.read("test.txt")).is_err());
         assert_eq!(refused.count(), 1);
         let urls = refused.urls();
@@ -1275,7 +1404,8 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code(), Some("EINVAL"));
 
-        let (sys, refused) = refusing_system();
+        let refusal = vm_denial_fixture();
+        let (sys, refused) = refusing_system_with(refusal.clone());
         let op = open_from_js(
             "oss",
             config(&[
@@ -1291,7 +1421,9 @@ mod tests {
             &sys,
         )
         .unwrap();
-        assert!(block_on(op.read("test.txt")).is_err());
+        let err = block_on(op.read("test.txt")).unwrap_err();
+        let js = crate::error::from_opendal(err, "read", Some("test.txt"));
+        assert_eq!(js, refusal);
         assert_eq!(refused.count(), 1);
         let urls = refused.urls();
         assert!(
@@ -1416,7 +1548,13 @@ mod tests {
         assert_eq!(err.code(), Some("EINVAL"));
     }
 
-    #[cfg(any(feature = "s3", feature = "oss", feature = "gcs", feature = "azblob"))]
+    #[cfg(any(
+        feature = "s3",
+        feature = "r2",
+        feature = "oss",
+        feature = "gcs",
+        feature = "azblob"
+    ))]
     #[derive(Clone, Debug)]
     struct RecordedRequest {
         method: String,
@@ -1426,7 +1564,13 @@ mod tests {
         body: Vec<u8>,
     }
 
-    #[cfg(any(feature = "s3", feature = "oss", feature = "gcs", feature = "azblob"))]
+    #[cfg(any(
+        feature = "s3",
+        feature = "r2",
+        feature = "oss",
+        feature = "gcs",
+        feature = "azblob"
+    ))]
     impl RecordedRequest {
         fn header(&self, name: &str) -> Option<&str> {
             self.headers
@@ -1436,7 +1580,13 @@ mod tests {
         }
     }
 
-    #[cfg(any(feature = "s3", feature = "oss", feature = "gcs", feature = "azblob"))]
+    #[cfg(any(
+        feature = "s3",
+        feature = "r2",
+        feature = "oss",
+        feature = "gcs",
+        feature = "azblob"
+    ))]
     struct LocalServer {
         addr: std::net::SocketAddr,
         requests: Arc<std::sync::Mutex<Vec<RecordedRequest>>>,
@@ -1444,7 +1594,13 @@ mod tests {
         join: Option<std::thread::JoinHandle<()>>,
     }
 
-    #[cfg(any(feature = "s3", feature = "oss", feature = "gcs", feature = "azblob"))]
+    #[cfg(any(
+        feature = "s3",
+        feature = "r2",
+        feature = "oss",
+        feature = "gcs",
+        feature = "azblob"
+    ))]
     impl LocalServer {
         fn start() -> Self {
             use std::io::{Read, Write};
@@ -1468,6 +1624,12 @@ mod tests {
                         }
                         Err(_) => break,
                     };
+                    // On Windows an accepted socket can inherit the listener's
+                    // nonblocking mode. Handle the connection as blocking so a
+                    // transient WouldBlock is never mistaken for EOF.
+                    if stream.set_nonblocking(false).is_err() {
+                        continue;
+                    }
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     let mut raw = Vec::new();
                     let mut buf = [0u8; 1024];
@@ -1481,6 +1643,15 @@ mod tests {
                                 {
                                     break Some(pos + 4);
                                 }
+                            }
+                            Err(err)
+                                if matches!(
+                                    err.kind(),
+                                    std::io::ErrorKind::Interrupted
+                                        | std::io::ErrorKind::WouldBlock
+                                ) =>
+                            {
+                                continue;
                             }
                             Err(_) => break None,
                         }
@@ -1510,8 +1681,18 @@ mod tests {
                     let mut body = raw[header_end..].to_vec();
                     while body.len() < content_length {
                         match stream.read(&mut buf) {
-                            Ok(0) | Err(_) => break,
+                            Ok(0) => break,
                             Ok(n) => body.extend_from_slice(&buf[..n]),
+                            Err(err)
+                                if matches!(
+                                    err.kind(),
+                                    std::io::ErrorKind::Interrupted
+                                        | std::io::ErrorKind::WouldBlock
+                                ) =>
+                            {
+                                continue;
+                            }
+                            Err(_) => break,
                         }
                     }
                     body.truncate(content_length);
@@ -1536,8 +1717,11 @@ mod tests {
                         "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
-                    let _ = stream.write_all(response.as_bytes());
+                    if stream.write_all(response.as_bytes()).is_err() {
+                        continue;
+                    }
                     let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
                 }
             });
             Self {
@@ -1557,7 +1741,13 @@ mod tests {
         }
     }
 
-    #[cfg(any(feature = "s3", feature = "oss", feature = "gcs", feature = "azblob"))]
+    #[cfg(any(
+        feature = "s3",
+        feature = "r2",
+        feature = "oss",
+        feature = "gcs",
+        feature = "azblob"
+    ))]
     impl Drop for LocalServer {
         fn drop(&mut self) {
             self.shutdown.store(true, Ordering::Relaxed);
@@ -2075,18 +2265,76 @@ mod tests {
         }));
         assert!(String::from_utf8_lossy(&key_request.body).contains("<KeyInfo>"));
 
-        let first_uri = first.uri().to_string();
-        assert_eq!(first.method(), &http::Method::GET);
-        assert!(
-            first_uri.starts_with(
-                "https://exampleaccount.blob.core.windows.net/example-container/folder%20space/nested/file%20name%2B.txt?"
-            ),
-            "{first_uri}"
-        );
-        assert!(first_uri.contains("sr=b"), "{first_uri}");
-        assert!(first_uri.contains("sp=r"), "{first_uri}");
-        assert!(first_uri.contains("sig="), "{first_uri}");
-        assert_eq!(second.uri().to_string(), first_uri);
+        fn assert_stable_presign(req: &opendal::raw::PresignedRequest) {
+            assert_eq!(req.method(), &http::Method::GET);
+            let uri = req.uri();
+            assert_eq!(
+                uri.scheme_str(),
+                Some("https"),
+                "unexpected scheme for {uri}"
+            );
+            assert_eq!(uri.host(), Some("exampleaccount.blob.core.windows.net"));
+            assert_eq!(
+                uri.path(),
+                "/example-container/folder%20space/nested/file%20name%2B.txt"
+            );
+            let query: std::collections::BTreeMap<_, _> = uri
+                .query()
+                .unwrap_or_default()
+                .split('&')
+                .filter_map(|pair| pair.split_once('='))
+                .collect();
+            assert_eq!(query.get("sr"), Some(&"b"));
+            assert_eq!(query.get("sp"), Some(&"r"));
+            assert_eq!(query.get("sv"), Some(&"2020-12-06"));
+            assert!(query.get("sig").is_some_and(|value| !value.is_empty()));
+            assert!(query.get("se").is_some_and(|value| !value.is_empty()));
+        }
+        assert_stable_presign(&first);
+        assert_stable_presign(&second);
+    }
+
+    #[cfg(feature = "azblob")]
+    #[test]
+    fn js_open_azblob_explicit_credentials_preserve_vm_denials() {
+        for label in ["ordinary", "delegation"] {
+            let refusal = vm_denial_fixture();
+            let (sys, refused) = refusing_system_with(refusal.clone());
+            let op = open_from_js(
+                "azblob",
+                config(&[
+                    ("container", "example-container"),
+                    ("endpoint", "https://exampleaccount.blob.core.windows.net"),
+                    ("account_name", "exampleaccount"),
+                    ("tenant_id", "tenant-id"),
+                    ("client_id", "client-id"),
+                    ("client_secret", "dummy-client-secret"),
+                    ("authority_host", "https://authority.example.invalid"),
+                ]),
+                &sys,
+            )
+            .unwrap();
+            let err = if label == "delegation" {
+                block_on(op.presign_read("test.txt", std::time::Duration::from_secs(60)))
+                    .unwrap_err()
+            } else {
+                block_on(op.read("test.txt")).unwrap_err()
+            };
+            let js = crate::error::from_opendal(
+                err,
+                if label == "delegation" {
+                    "presignRead"
+                } else {
+                    "read"
+                },
+                Some("test.txt"),
+            );
+            assert_eq!(
+                js, refusal,
+                "{label} denied request lost typed error: {js:?}"
+            );
+            assert_eq!(refused.count(), 1, "{label} request count");
+        }
     }
 
     #[test]
