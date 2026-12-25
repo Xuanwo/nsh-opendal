@@ -16,24 +16,36 @@
 //! transport and are checked before every hop, but idle connections and TLS
 //! session state are shared. This trades per-VM connection isolation for
 //! fewer handshakes and pools; use [`NshHttpTransport::with_timeouts`] when a
-//! transport needs a dedicated client with non-default timeouts. The defaults
-//! are a 30-second connect timeout, a 60-second idle read timeout, and no
-//! overall transfer deadline (large streaming transfers may legitimately run
-//! for a long time).
+//! transport needs a dedicated client with non-default timeouts. Defaults apply
+//! per hop of the built-in client: a 30-second connect timeout, a 60-second
+//! idle read timeout (waiting for response headers and between body reads,
+//! resetting after each successful read), and no total deadline (large
+//! streaming transfers may legitimately run for a long time). A configured
+//! total timeout is a per-hop request deadline through that hop's response
+//! body, not an aggregate across redirects or a streaming operation. Timeouts
+//! for `HostSingleHop` transports belong to the host transport.
 //!
 //! # Host transport contract
 //!
-//! [`NshHttpTransport::with_host_transport`] wraps a host-configured
-//! [`HttpTransporter`] (for example the proxy, mTLS, or custom transport on a
-//! named operator's `OperationContext`) instead of replacing it. The wrapper
-//! authorizes each request URL and redirect hop itself, strips headers, and
-//! replays each hop through the host transport. A wrapped host transport is
-//! therefore required to return `3xx` redirect responses to the wrapper rather
-//! than following them internally. OpenDAL's default `reqwest` transport
-//! follows redirects internally; when it does so, OpenDAL marks the response
-//! with an [`opendal::HttpRedirect`] extension. This transport never emits
-//! `HttpRedirect` and refuses any response carrying one because the
-//! intermediate hops could not be checked against `capabilities.network`.
+//! Named registrations use the built-in per-VM NSH HTTP client by default and
+//! never inspect or delegate to an operator's base HTTP transport.
+//! [`NshHttpTransport::with_host_transport`] is only for the explicit
+//! `NamedTransport::HostSingleHop` opt-in, which preserves a trusted
+//! host-configured [`HttpTransporter`] (for example proxy, mTLS, or a custom
+//! transport) while still enforcing this VM's policy before every request and
+//! redirect hop.
+//!
+//! The wrapped host transport must be trusted to perform exactly one hop per
+//! fetch: it must return `3xx` redirect responses unchanged instead of
+//! following them internally, and must not use OpenDAL's
+//! [`opendal::HttpRedirect`] extension. The wrapper authorizes each URL,
+//! strips headers, and replays each hop through the host transport when the
+//! host returns `3xx`. If the host transport follows a redirect internally,
+//! OpenDAL's default `reqwest` transport marks the response with
+//! [`opendal::HttpRedirect`]; this transport never emits `HttpRedirect` and
+//! refuses any response carrying one, but that refusal happens after the host
+//! transport already fetched the response. It is fail-closed, not a way to
+//! make an auto-following transport satisfy per-hop pre-request authorization.
 //! Host transports must also avoid re-adding credentials across origins
 //! through their own default headers or cookie state; the wrapper strips
 //! credentials from the request headers it forwards.
@@ -50,7 +62,8 @@ use http::{HeaderMap, Method, Request, Response, StatusCode};
 use nsh_core::access::{Access, is_same_origin};
 use nsh_core::element::RefuseConnections;
 use opendal::{
-    Buffer, Error, ErrorKind, HttpBody, HttpRedirect, HttpTransport, HttpTransporter, Result,
+    Buffer, Error, ErrorKind, HttpBody, HttpRedirect, HttpTransport, HttpTransporter, HttpUri,
+    Result,
 };
 use url::Url;
 
@@ -63,14 +76,23 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default idle read timeout for outbound storage requests.
 pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Timeouts applied when building a dedicated [`reqwest::Client`].
+/// Formats a URL for diagnostics using OpenDAL's [`HttpUri`] redaction, which
+/// masks URL userinfo and recognized cloud signing query values while keeping
+/// origin, path, and non-secret parameters useful.
+fn redacted_url(url: &str) -> String {
+    HttpUri::new(url).redacted_uri().to_owned()
+}
+
+/// Timeouts applied per hop when building a [`reqwest::Client`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransportTimeouts {
-    /// Deadline for connecting to the origin.
+    /// Deadline for each connection attempt to a hop's origin.
     pub connect: Option<Duration>,
-    /// Idle timeout for each read; resets after a successful read.
+    /// Idle timeout waiting for response headers or the next body read; resets
+    /// after each successful read.
     pub read: Option<Duration>,
-    /// Optional total deadline through the end of the response body.
+    /// Optional total deadline for one hop's request from connect through the
+    /// end of its response body; it does not span redirect hops or a stream.
     pub total: Option<Duration>,
 }
 
@@ -115,6 +137,9 @@ impl NshHttpTransport {
     /// with `timeouts`.
     ///
     /// This client is not shared because reqwest applies timeouts per client.
+    /// Timeouts apply per hop: `connect` and `total` bound one request (with
+    /// `total` ending after that hop's response body), while `read` resets
+    /// after each successful read and never spans the redirect chain.
     pub fn with_timeouts(
         access: Arc<Access>,
         refuse_connections: Option<RefuseConnections>,
@@ -127,12 +152,16 @@ impl NshHttpTransport {
         })
     }
 
-    /// Creates a transport that preserves and wraps `host` while enforcing
-    /// this VM's network policy on every request and redirect hop.
+    /// Creates a transport that preserves and wraps a trusted host-supplied
+    /// single-hop transport while enforcing this VM's network policy before
+    /// every request and redirect hop.
     ///
+    /// Only use this for the explicit `NamedTransport::HostSingleHop` opt-in.
     /// See the module documentation for the host transport contract: `host`
-    /// must return redirect responses to this wrapper instead of following
-    /// them internally, and must not emit [`opendal::HttpRedirect`].
+    /// must return `3xx` redirect responses unchanged instead of following
+    /// them internally, and must not use [`opendal::HttpRedirect`]. Refusing
+    /// an `HttpRedirect` response after `host` returns is fail-closed and does
+    /// not turn an auto-following transport into a safe per-hop delegate.
     pub fn with_host_transport(
         host: HttpTransporter,
         access: Arc<Access>,
@@ -158,16 +187,14 @@ impl NshHttpTransport {
             .access
             .http_url(method, url)
             .ok_or_else(|| {
+                let resource = redacted_url(url);
                 let message = format!(
-                    "network request `{method} {url}` is not granted by capabilities.network"
+                    "network request `{method} {resource}` is not granted by capabilities.network"
                 );
                 Error::new(ErrorKind::PermissionDenied, message.clone())
                     .with_context("method", method)
-                    .with_context("url", url)
-                    .set_source(TransportError::NetworkDenied {
-                        message,
-                        resource: url.to_owned(),
-                    })
+                    .with_context("url", &resource)
+                    .set_source(TransportError::NetworkDenied { message, resource })
             })?
             .into_owned();
 
@@ -175,7 +202,7 @@ impl NshHttpTransport {
             let error = refuse(&checked);
             let message = error.message().to_owned();
             return Err(Error::new(ErrorKind::PermissionDenied, message)
-                .with_context("url", &checked)
+                .with_context("url", redacted_url(&checked))
                 .set_source(TransportError::ConnectionRefused { error }));
         }
 
@@ -197,30 +224,28 @@ impl HttpTransport for NshHttpTransport {
 
 impl NshHttpTransport {
     async fn fetch_inner(&self, req: Request<Buffer>) -> Result<Response<HttpBody>> {
-        if req.extensions().get::<HttpRedirect>().is_some() {
-            let url = req.uri().to_string();
-            let message =
-                "NshHttpTransport does not support delegated HttpRedirect reuse".to_owned();
-            return Err(Error::new(ErrorKind::Unsupported, message.clone())
-                .with_context("url", &url)
-                .set_source(TransportError::NetworkDenied {
-                    message,
-                    resource: url,
-                }));
-        }
-
         let (parts, body) = req.into_parts();
         let mut method = parts.method;
         let mut current_url = parts.uri.to_string();
         let mut headers = parts.headers;
         let version = parts.version;
+        let mut extensions = parts.extensions;
+        // Never forward stale redirect reuse metadata to a delegated transport.
+        extensions.remove::<HttpRedirect>();
         let mut body_bytes = body.to_bytes();
         drop(body);
 
         for hop in 0..=MAX_REDIRECTS {
             let checked_url = self.authorize(method.as_str(), &current_url)?;
             let resp = self
-                .send_hop(&method, &checked_url, version, &headers, &body_bytes)
+                .send_hop(
+                    &method,
+                    &checked_url,
+                    version,
+                    &headers,
+                    &body_bytes,
+                    &extensions,
+                )
                 .await?;
 
             let status = resp.status();
@@ -276,6 +301,7 @@ impl NshHttpTransport {
         version: http::Version,
         headers: &HeaderMap,
         body_bytes: &bytes::Bytes,
+        extensions: &http::Extensions,
     ) -> Result<Response<HttpBody>> {
         match &self.backend {
             Backend::SharedClient(client) => {
@@ -293,11 +319,12 @@ impl NshHttpTransport {
                     builder = builder.body(body_bytes.clone());
                 }
 
+                let safe_url = redacted_url(checked_url);
                 let resp = builder.send().await.map_err(|err| {
                     Error::new(ErrorKind::Unexpected, "HTTP request failed")
-                        .with_context("url", checked_url)
+                        .with_context("url", &safe_url)
                         .with_context("method", method.as_str())
-                        .set_source(err)
+                        .set_source(err.without_url())
                         .set_temporary()
                 })?;
 
@@ -317,19 +344,19 @@ impl NshHttpTransport {
                             .set_source(err)
                     })?;
                 *hop.headers_mut() = headers.clone();
+                let mut hop_extensions = extensions.clone();
+                hop_extensions.remove::<HttpRedirect>();
+                *hop.extensions_mut() = hop_extensions;
 
                 let resp = host.fetch(hop).await?;
                 if let Some(redirect) = resp.extensions().get::<HttpRedirect>() {
-                    let target = redirect.uri().original_uri().to_owned();
+                    let resource = redacted_url(redirect.uri().original_uri());
                     let message = format!(
-                        "host HTTP transport followed a redirect to `{target}` without per-hop NSH network checks; configure it to return 3xx responses instead"
+                        "host HTTP transport followed a redirect to `{resource}`; HostSingleHop transports must return 3xx responses unchanged"
                     );
                     return Err(Error::new(ErrorKind::PermissionDenied, message.clone())
-                        .with_context("url", &target)
-                        .set_source(TransportError::NetworkDenied {
-                            message,
-                            resource: target,
-                        }));
+                        .with_context("url", &resource)
+                        .set_source(TransportError::NetworkDenied { message, resource }));
                 }
                 Ok(resp)
             }
@@ -396,7 +423,7 @@ pub(crate) fn resolve_redirect(current_url: &str, location: &str) -> Result<Stri
     })?;
 
     if base.scheme() == "https" && next.scheme() != "https" {
-        let resource = next.to_string();
+        let resource = redacted_url(next.as_str());
         let message = format!("refusing redirect downgrade from https to `{resource}`");
         return Err(Error::new(ErrorKind::PermissionDenied, message.clone())
             .with_context("url", &resource)
@@ -413,12 +440,21 @@ fn is_sensitive_header_name(name: &http::HeaderName) -> bool {
     )
 }
 
-/// Strips credentials (standard names and any header marked sensitive) and
-/// `Host` when a redirect crosses origins.
+/// Strips credentials (standard names and any header with a sensitive value)
+/// and `Host` when a redirect crosses origins, keeping repeated non-sensitive
+/// headers and their sensitivity marks intact.
 fn strip_sensitive_headers(headers: &mut HeaderMap) {
-    headers.retain(|name, value| {
-        name != HOST && !is_sensitive_header_name(name) && !value.is_sensitive()
-    });
+    let mut remove = Vec::new();
+    for (name, value) in headers.iter() {
+        if (name == HOST || is_sensitive_header_name(name) || value.is_sensitive())
+            && !remove.iter().any(|existing| existing == name)
+        {
+            remove.push(name.clone());
+        }
+    }
+    for name in remove {
+        headers.remove(name);
+    }
 }
 
 /// Strips representation headers when a redirect downgrades the method and
@@ -430,6 +466,7 @@ fn strip_entity_headers(headers: &mut HeaderMap) {
     headers.remove(CONTENT_LANGUAGE);
     headers.remove(CONTENT_LOCATION);
     headers.remove(TRANSFER_ENCODING);
+    headers.remove("content-md5");
 }
 
 fn into_opendal_response(resp: reqwest::Response) -> Result<Response<HttpBody>> {
@@ -438,12 +475,17 @@ fn into_opendal_response(resp: reqwest::Response) -> Result<Response<HttpBody>> 
     })?;
     let content_length = resp.content_length();
     let response_headers = resp.headers().clone();
+    let safe_url = redacted_url(resp.url().as_str());
 
-    let stream = resp.bytes_stream().map_ok(Buffer::from).map_err(|err| {
-        Error::new(ErrorKind::Unexpected, "failed to read HTTP response stream")
-            .set_source(err)
-            .set_temporary()
-    });
+    let stream = resp
+        .bytes_stream()
+        .map_ok(Buffer::from)
+        .map_err(move |err| {
+            Error::new(ErrorKind::Unexpected, "failed to read HTTP response stream")
+                .with_context("url", &safe_url)
+                .set_source(err.without_url())
+                .set_temporary()
+        });
 
     let body = HttpBody::new(stream, content_length);
     let mut response = Response::new(body);
@@ -466,6 +508,7 @@ mod tests {
     use http::header::{AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION};
     use nsh_core::access::{Capabilities, HostPattern};
     use nsh_core::element::JsError;
+    use opendal::raw::{Operation, ServiceOperation};
 
     #[derive(Clone, Debug)]
     struct SeenRequest {
@@ -473,6 +516,7 @@ mod tests {
         uri: String,
         headers: HeaderMap,
         body: Vec<u8>,
+        extensions: http::Extensions,
     }
 
     #[derive(Clone)]
@@ -502,6 +546,7 @@ mod tests {
                 uri: parts.uri.to_string(),
                 headers: parts.headers,
                 body: body.to_vec(),
+                extensions: parts.extensions,
             });
             self.responses
                 .lock()
@@ -577,7 +622,7 @@ mod tests {
                 );
                 assert_eq!(
                     fields.field("resource").and_then(|v| v.as_str()),
-                    Some("https://evil.example.net/secret?token=dummy")
+                    Some("https://evil.example.net/secret?token=[REDACTED]")
                 );
             }
             other => panic!("expected Fields, got {other:?}"),
@@ -616,11 +661,60 @@ mod tests {
         let ok = resolve_redirect("https://a.example.com/x", "/y").unwrap();
         assert_eq!(ok, "https://a.example.com/y");
 
-        let err =
-            resolve_redirect("https://a.example.com/x", "http://a.example.com/y").unwrap_err();
+        let err = resolve_redirect(
+            "https://a.example.com/x",
+            "http://a.example.com/y?sv=2024&sig=dummy-downgrade-secret",
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        let debug = format!("{err:?}");
+        assert!(!debug.contains("dummy-downgrade-secret"));
         let denied = crate::error::from_opendal(err, "read", Some("key"));
         assert_eq!(denied.code(), Some("ERR_ACCESS_DENIED"));
+        assert!(!denied.message().contains("dummy-downgrade-secret"));
+        match denied {
+            JsError::Fields(fields) => {
+                let resource = fields.field("resource").and_then(|v| v.as_str()).unwrap();
+                assert!(resource.contains("http://a.example.com/y"));
+                assert!(resource.contains("sig=[REDACTED]"));
+            }
+            other => panic!("expected Fields, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn signed_url_denial_redacts_host_credentials_in_diagnostics() {
+        let transport = NshHttpTransport::new(access_for(&["s3.example.com"]), None).unwrap();
+        let err = transport
+            .authorize(
+                "GET",
+                "https://user:dummy-password@blob.example.com/container/object?sv=2024&sig=dummy-signature&se=2099",
+            )
+            .unwrap_err();
+        let debug = format!("{err:?}");
+        assert!(!debug.contains("dummy-password"));
+        assert!(!debug.contains("dummy-signature"));
+
+        let denied = crate::error::from_opendal(err, "read", Some("key"));
+        assert_eq!(denied.code(), Some("ERR_ACCESS_DENIED"));
+        assert!(!denied.message().contains("dummy-password"));
+        assert!(!denied.message().contains("dummy-signature"));
+        match denied {
+            JsError::Fields(fields) => {
+                assert_eq!(
+                    fields.field("permission").and_then(|v| v.as_str()),
+                    Some("network")
+                );
+                let resource = fields.field("resource").and_then(|v| v.as_str()).unwrap();
+                assert!(resource.contains("blob.example.com/container/object"));
+                assert!(resource.contains("sig=[REDACTED]"));
+                assert!(resource.contains("sv=2024"));
+                assert!(!resource.contains("dummy-password"));
+                assert!(!resource.contains("dummy-signature"));
+                assert!(!resource.contains("user:"));
+            }
+            other => panic!("expected Fields, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -662,9 +756,22 @@ mod tests {
         headers.insert(CONTENT_LOCATION, "/start".parse().unwrap());
         headers.insert(TRANSFER_ENCODING, "chunked".parse().unwrap());
         headers.insert(
-            http::HeaderName::from_static("x-custom"),
-            "keep".parse().unwrap(),
+            http::HeaderName::from_static("content-md5"),
+            "dummy-md5".parse().unwrap(),
         );
+        headers.append(
+            http::HeaderName::from_static("x-custom"),
+            "keep-1".parse().unwrap(),
+        );
+        headers.append(
+            http::HeaderName::from_static("x-custom"),
+            "keep-2".parse().unwrap(),
+        );
+        req.extensions_mut().insert(Operation::Read);
+        req.extensions_mut().insert(ServiceOperation("Get"));
+        req.extensions_mut().insert(HttpRedirect::new(
+            "https://stale.example.net/ignored".parse().unwrap(),
+        ));
 
         let resp = HttpTransporter::new(transport).send(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -676,6 +783,15 @@ mod tests {
         assert_eq!(seen[0].uri, "https://a.example.com/start");
         assert_eq!(seen[0].body, b"payload");
         assert!(seen[0].headers.get(AUTHORIZATION).unwrap().is_sensitive());
+        assert_eq!(
+            seen[0].extensions.get::<Operation>(),
+            Some(&Operation::Read)
+        );
+        assert_eq!(
+            seen[0].extensions.get::<ServiceOperation>(),
+            Some(&ServiceOperation("Get"))
+        );
+        assert!(seen[0].extensions.get::<HttpRedirect>().is_none());
         assert!(
             seen[0]
                 .headers
@@ -708,10 +824,20 @@ mod tests {
                 .get("x-amz-server-side-encryption-customer-key")
                 .is_none()
         );
+        assert!(second.headers.get("content-md5").is_none());
+        let kept: Vec<_> = second
+            .headers
+            .get_all("x-custom")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(kept, ["keep-1", "keep-2"]);
+        assert_eq!(second.extensions.get::<Operation>(), Some(&Operation::Read));
         assert_eq!(
-            second.headers.get("x-custom").and_then(|v| v.to_str().ok()),
-            Some("keep")
+            second.extensions.get::<ServiceOperation>(),
+            Some(&ServiceOperation("Get"))
         );
+        assert!(second.extensions.get::<HttpRedirect>().is_none());
     }
 
     #[tokio::test]
@@ -766,7 +892,10 @@ mod tests {
     async fn delegated_redirect_hop_is_reauthorized_before_contacting_target() {
         let scripted = ScriptedTransport::new(vec![response(
             StatusCode::FOUND,
-            &[("location", "https://evil.example.net/steal")],
+            &[(
+                "location",
+                "https://evil.example.net/steal?sv=2024&sig=dummy-hop-secret",
+            )],
             "",
         )]);
         let transport = NshHttpTransport::with_host_transport(
@@ -779,19 +908,21 @@ mod tests {
             .unwrap();
 
         let err = HttpTransporter::new(transport).send(req).await.unwrap_err();
+        assert!(!format!("{err:?}").contains("dummy-hop-secret"));
         let denied = crate::error::from_opendal(err, "read", Some("key"));
 
         assert_eq!(denied.code(), Some("ERR_ACCESS_DENIED"));
+        assert!(!denied.message().contains("dummy-hop-secret"));
         match denied {
             JsError::Fields(fields) => {
                 assert_eq!(
                     fields.field("permission").and_then(|v| v.as_str()),
                     Some("network")
                 );
-                assert_eq!(
-                    fields.field("resource").and_then(|v| v.as_str()),
-                    Some("https://evil.example.net/steal")
-                );
+                let resource = fields.field("resource").and_then(|v| v.as_str()).unwrap();
+                assert!(resource.contains("evil.example.net/steal"));
+                assert!(resource.contains("sig=[REDACTED]"));
+                assert!(!resource.contains("dummy-hop-secret"));
             }
             other => panic!("expected Fields, got {other:?}"),
         }
@@ -802,7 +933,9 @@ mod tests {
     async fn delegated_transport_refuses_internally_followed_redirect() {
         let mut redirected = response(StatusCode::OK, &[], "redirected");
         redirected.extensions_mut().insert(HttpRedirect::new(
-            "https://b.example.com/final".parse().unwrap(),
+            "https://b.example.com/final?sv=2024&sig=dummy-redirect-secret"
+                .parse()
+                .unwrap(),
         ));
         let scripted = ScriptedTransport::new(vec![redirected]);
         let transport = NshHttpTransport::with_host_transport(
@@ -815,9 +948,21 @@ mod tests {
             .unwrap();
 
         let err = HttpTransporter::new(transport).send(req).await.unwrap_err();
+        let debug = format!("{err:?}");
+        assert!(!debug.contains("dummy-redirect-secret"));
         let denied = crate::error::from_opendal(err, "read", Some("key"));
 
         assert_eq!(denied.code(), Some("ERR_ACCESS_DENIED"));
+        assert!(!denied.message().contains("dummy-redirect-secret"));
+        match denied {
+            JsError::Fields(fields) => {
+                let resource = fields.field("resource").and_then(|v| v.as_str()).unwrap();
+                assert!(resource.contains("b.example.com/final"));
+                assert!(resource.contains("sig=[REDACTED]"));
+                assert!(!resource.contains("dummy-redirect-secret"));
+            }
+            other => panic!("expected Fields, got {other:?}"),
+        }
         assert_eq!(scripted.seen().len(), 1);
     }
 
@@ -919,28 +1064,80 @@ mod tests {
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n")
                 .unwrap();
             stream.flush().unwrap();
-            let _ = wait.recv_timeout(Duration::from_secs(2));
+            let _ = wait.recv_timeout(Duration::from_secs(3));
         });
 
         let timeouts = TransportTimeouts {
-            read: Some(Duration::from_millis(100)),
+            read: Some(Duration::from_millis(500)),
             total: None,
             ..Default::default()
         };
         let transport =
             NshHttpTransport::with_timeouts(access_for(&["127.0.0.1"]), None, timeouts).unwrap();
-        let req = Request::get(format!("http://{addr}/stall"))
-            .body(Buffer::new())
-            .unwrap();
-        let result = tokio::time::timeout(
-            Duration::from_millis(750),
-            HttpTransporter::new(transport).send(req),
-        )
-        .await
-        .expect("read timeout did not abort stalled response body");
-        assert!(result.is_err());
+        let req = Request::get(format!(
+            "http://{addr}/stall?sv=2024&sig=dummy-timeout-secret"
+        ))
+        .body(Buffer::new())
+        .unwrap();
+        let transporter = HttpTransporter::new(transport);
+        let mut response = tokio::time::timeout(Duration::from_secs(2), transporter.fetch(req))
+            .await
+            .expect("response headers timed out")
+            .expect("response headers failed");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let err = tokio::time::timeout(Duration::from_secs(2), response.body_mut().to_buffer())
+            .await
+            .expect("read timeout did not abort stalled response body")
+            .unwrap_err();
+        let source = std::error::Error::source(&err)
+            .and_then(|err| err.downcast_ref::<reqwest::Error>())
+            .expect("body error should wrap the reqwest error");
+        assert!(
+            source.is_timeout(),
+            "expected reqwest timeout, got {source:?}"
+        );
+        assert!(source.url().is_none());
+        assert!(!format!("{err:?}").contains("dummy-timeout-secret"));
+        let js = crate::error::from_opendal(err, "read", Some("key"));
+        assert!(!js.message().contains("dummy-timeout-secret"));
 
         let _ = release.send(());
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn reqwest_send_errors_redact_signed_url() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 256];
+            while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                seen.extend_from_slice(&buf[..n]);
+            }
+            drop(stream);
+        });
+
+        let transport = NshHttpTransport::new(access_for(&["127.0.0.1"]), None).unwrap();
+        let req = Request::get(format!(
+            "http://{addr}/object?sv=2024&sig=dummy-send-secret"
+        ))
+        .body(Buffer::new())
+        .unwrap();
+        let err = HttpTransporter::new(transport).send(req).await.unwrap_err();
+        let source = std::error::Error::source(&err)
+            .and_then(|err| err.downcast_ref::<reqwest::Error>())
+            .expect("send error should wrap the reqwest error");
+        assert!(source.url().is_none());
+        assert!(!format!("{err:?}").contains("dummy-send-secret"));
+        let js = crate::error::from_opendal(err, "read", Some("key"));
+        assert!(!js.message().contains("dummy-send-secret"));
         server.join().unwrap();
     }
 }

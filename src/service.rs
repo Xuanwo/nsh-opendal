@@ -8,6 +8,40 @@ use opendal::Operator;
 
 use crate::error;
 
+/// Transport policy for an operator registered by name.
+///
+/// [`NamedTransport::BuiltIn`] is the default. `OpenDAL.named` attaches the
+/// built-in per-VM NSH HTTP client (shared `reqwest::Client`, manual redirects,
+/// and per-hop capability checks) and does not inspect or call the
+/// operator's base HTTP transport.
+///
+/// [`NamedTransport::HostSingleHop`] is an explicit opt-in for a trusted host
+/// transport configured on the operator's `OperationContext` (for example
+/// proxy or mTLS). NSH wraps that transport, checks the current VM's
+/// `capabilities.network` before every request and redirect hop, strips
+/// sensitive headers and `Host` across origins, and replays each hop through
+/// the host transport. The host transport must return `3xx` redirect
+/// responses unchanged instead of following them internally, and must not use
+/// OpenDAL's `HttpRedirect` extension. NSH refuses an `HttpRedirect` response,
+/// but since the host transport has already fetched it by then, that refusal
+/// is fail-closed rather than a way to make an auto-following transport safe.
+/// Only opt in when the host transport is trusted to satisfy this single-hop
+/// contract.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NamedTransport {
+    /// Use the built-in per-VM NSH HTTP client (default).
+    #[default]
+    BuiltIn,
+    /// Preserve and wrap the operator's host-supplied single-hop transport.
+    HostSingleHop,
+}
+
+#[derive(Clone)]
+struct NamedEntry {
+    operator: Operator,
+    transport: NamedTransport,
+}
+
 /// Named operators scoped to one NSH engine.
 ///
 /// Provide a scope to an engine by inserting it into its context:
@@ -25,7 +59,7 @@ use crate::error;
 /// [`NamedOperators::unregister`] calls.
 #[derive(Clone, Default)]
 pub struct NamedOperators {
-    inner: Arc<RwLock<HashMap<String, Operator>>>,
+    inner: Arc<RwLock<HashMap<String, NamedEntry>>>,
 }
 
 impl NamedOperators {
@@ -34,12 +68,30 @@ impl NamedOperators {
         Self::default()
     }
 
-    /// Registers or replaces `operator` under `name` in this scope.
+    /// Registers or replaces `operator` under `name` in this scope using the
+    /// built-in per-VM NSH HTTP client.
     pub fn register(&self, name: impl Into<String>, operator: Operator) {
+        self.register_with(name, operator, NamedTransport::BuiltIn);
+    }
+
+    /// Registers or replaces `operator` under `name` in this scope with an
+    /// explicit [`NamedTransport`] policy.
+    pub fn register_with(
+        &self,
+        name: impl Into<String>,
+        operator: Operator,
+        transport: NamedTransport,
+    ) {
         self.inner
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(name.into(), operator);
+            .insert(
+                name.into(),
+                NamedEntry {
+                    operator,
+                    transport,
+                },
+            );
     }
 
     /// Removes the operator under `name`, returning it if present.
@@ -48,10 +100,15 @@ impl NamedOperators {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(name)
+            .map(|entry| entry.operator)
     }
 
     /// Returns the operator under `name`, if registered in this scope.
     pub fn get(&self, name: &str) -> Option<Operator> {
+        self.get_entry(name).map(|entry| entry.operator)
+    }
+
+    fn get_entry(&self, name: &str) -> Option<NamedEntry> {
         self.inner
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -66,14 +123,21 @@ impl NamedOperators {
 static GLOBAL_NAMED_OPERATORS: LazyLock<NamedOperators> = LazyLock::new(NamedOperators::new);
 
 /// Registers a Rust-constructed [`Operator`] under `name` in the process-wide
-/// map so TSX (and Rust) code can obtain it via `OpenDAL.named(name)` /
-/// [`named_operator`].
+/// map using the built-in per-VM NSH HTTP client.
 ///
 /// Engines configured with an engine-scoped [`NamedOperators`] do not read
 /// this process-wide map. Replacing an existing name updates the stored
-/// operator for subsequent `named()` calls.
+/// operator for subsequent `named()` calls. Use [`register_named_with`] with
+/// [`NamedTransport::HostSingleHop`] to preserve a trusted host single-hop
+/// HTTP transport.
 pub fn register_named(name: impl Into<String>, operator: Operator) {
     GLOBAL_NAMED_OPERATORS.register(name, operator);
+}
+
+/// Registers a Rust-constructed [`Operator`] under `name` in the process-wide
+/// map with an explicit [`NamedTransport`] policy.
+pub fn register_named_with(name: impl Into<String>, operator: Operator, transport: NamedTransport) {
+    GLOBAL_NAMED_OPERATORS.register_with(name, operator, transport);
 }
 
 /// Removes a previously registered process-wide named operator, returning it
@@ -88,10 +152,16 @@ pub fn unregister_named(name: &str) -> Option<Operator> {
 /// returns `None` if `name` is absent from that scope; only engines without a
 /// scope fall back to the process-wide table seeded by [`register_named`].
 pub fn named_operator(name: &str) -> Option<Operator> {
-    if let Some(operators) = nsh_core::element::engine_context::<NamedOperators>() {
-        return operators.get(name);
-    }
-    GLOBAL_NAMED_OPERATORS.get(name)
+    named_registration(name).map(|(operator, _)| operator)
+}
+
+pub(crate) fn named_registration(name: &str) -> Option<(Operator, NamedTransport)> {
+    let entry = if let Some(operators) = nsh_core::element::engine_context::<NamedOperators>() {
+        operators.get_entry(name)
+    } else {
+        GLOBAL_NAMED_OPERATORS.get_entry(name)
+    };
+    entry.map(|entry| (entry.operator, entry.transport))
 }
 
 /// Returns the list of OpenDAL service scheme names compiled into this build.
@@ -193,8 +263,10 @@ pub(crate) fn open_from_js(
     attach_vm_transport(op, sys)
 }
 
-/// Attaches the per-VM capability-checked HTTP transport when `http-client`
-/// is enabled. Used for operators opened from JS configuration.
+/// Attaches the built-in per-VM capability-checked HTTP transport when
+/// `http-client` is enabled. Used for operators opened from JS configuration
+/// and for default named registrations; the operator's existing base HTTP
+/// transport is replaced rather than inspected.
 #[cfg(feature = "http-client")]
 pub(crate) fn attach_vm_transport(op: Operator, sys: &System) -> Result<Operator, JsError> {
     let transport =
@@ -211,12 +283,12 @@ pub(crate) fn attach_vm_transport(op: Operator, _sys: &System) -> Result<Operato
     Ok(op)
 }
 
-/// Attaches a per-VM capability-checked transport while preserving the
-/// operator's existing host-configured HTTP transport (proxy, mTLS, or custom
-/// transport) as the per-hop delegate. See [`crate::transport`] for the host
-/// transport contract.
+/// Wraps the operator's existing host-configured HTTP transport as the
+/// per-hop delegate for a registration explicitly opting into
+/// [`NamedTransport::HostSingleHop`]. See [`crate::transport`] for the host
+/// single-hop contract.
 #[cfg(feature = "http-client")]
-pub(crate) fn attach_named_transport(op: Operator, sys: &System) -> Result<Operator, JsError> {
+pub(crate) fn attach_host_transport(op: Operator, sys: &System) -> Result<Operator, JsError> {
     let base_ctx = op.base_context().clone();
     let transport = crate::transport::NshHttpTransport::with_host_transport(
         base_ctx.http_transport().clone(),
@@ -228,7 +300,7 @@ pub(crate) fn attach_named_transport(op: Operator, sys: &System) -> Result<Opera
 }
 
 #[cfg(not(feature = "http-client"))]
-pub(crate) fn attach_named_transport(op: Operator, _sys: &System) -> Result<Operator, JsError> {
+pub(crate) fn attach_host_transport(op: Operator, _sys: &System) -> Result<Operator, JsError> {
     Ok(op)
 }
 
@@ -266,12 +338,19 @@ fn validate_fs_root(cfg: &mut BTreeMap<String, String>, sys: &System) -> Result<
 #[cfg(all(test, feature = "http-client", feature = "memory"))]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener};
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::Duration;
 
     use futures_util::stream;
     use http::{Request, Response, StatusCode};
-    use nsh_core::access::Access;
+    use nsh_core::access::{Access, Capabilities, HostPattern};
+    use nsh_core::element::EngineContext;
     use opendal::{Buffer, HttpBody, HttpTransport, HttpTransporter};
+
+    use crate::storage::OpenDAL;
 
     struct MarkerTransport {
         called: Arc<AtomicBool>,
@@ -288,27 +367,154 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn named_transport_preserves_host_configured_transport() {
+    fn memory_operator_with_host_transport(called: &Arc<AtomicBool>) -> Operator {
         ensure_opendal_initialized();
-        let called = Arc::new(AtomicBool::new(false));
         let host = HttpTransporter::new(MarkerTransport {
             called: called.clone(),
         });
         let op = Operator::via_iter("memory", std::iter::empty::<(String, String)>()).unwrap();
         let base_ctx = op.base_context().with_http_transport(host);
-        let op = op.with_context(base_ctx);
+        op.with_context(base_ctx)
+    }
 
+    fn allow_hosts(hosts: &[&str]) -> System {
+        let mut caps = Capabilities::default();
+        for host in hosts {
+            caps.network.hosts.push(HostPattern::new(host).unwrap());
+        }
         let mut sys = System::default();
-        sys.access = Arc::new(Access::all());
-        let op = attach_named_transport(op, &sys).unwrap();
+        sys.access = Arc::new(Access {
+            declared: caps,
+            granted: None,
+        });
+        sys
+    }
 
+    fn spawn_redirect_response(location: &'static str) -> (SocketAddr, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 256];
+            while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                seen.extend_from_slice(&buf[..n]);
+            }
+            write!(
+                stream,
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            stream.flush().unwrap();
+        });
+        (addr, server)
+    }
+
+    async fn assert_default_named_denies_redirect(name: &str, scope: Option<&NamedOperators>) {
+        let host_called = Arc::new(AtomicBool::new(false));
+        let operator = memory_operator_with_host_transport(&host_called);
+        match scope {
+            Some(scope) => scope.register(name, operator),
+            None => register_named(name, operator),
+        }
+        let _guard = scope.map(|scope| EngineContext::default().with(scope.clone()).enter());
+
+        let (addr, server) = spawn_redirect_response("https://evil.example.net/steal");
+        let sys = allow_hosts(&["127.0.0.1"]);
+        let storage = OpenDAL::named(name.into(), sys).unwrap();
+        let req = Request::get(format!("http://{addr}/start"))
+            .body(Buffer::new())
+            .unwrap();
+        let err = storage
+            .operator()
+            .base_context()
+            .http_transport()
+            .send(req)
+            .await
+            .unwrap_err();
+        let denied = crate::error::from_opendal(err, "read", Some("key"));
+
+        assert_eq!(denied.code(), Some("ERR_ACCESS_DENIED"));
+        assert_eq!(
+            match denied {
+                nsh_core::element::JsError::Fields(fields) => fields
+                    .field("resource")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+                _ => None,
+            },
+            Some("https://evil.example.net/steal".to_owned())
+        );
+        assert!(!host_called.load(Ordering::SeqCst));
+        if scope.is_none() {
+            assert!(unregister_named(name).is_some());
+        }
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn default_named_selection_uses_builtin_transport() {
+        let scope = NamedOperators::new();
+        assert_default_named_denies_redirect("scoped-default", Some(&scope)).await;
+        assert_default_named_denies_redirect("global-default", None).await;
+    }
+
+    #[tokio::test]
+    async fn host_single_hop_opt_in_preserves_host_transport() {
+        ensure_opendal_initialized();
+
+        let scoped_called = Arc::new(AtomicBool::new(false));
+        let scope = NamedOperators::new();
+        scope.register_with(
+            "scoped-host",
+            memory_operator_with_host_transport(&scoped_called),
+            NamedTransport::HostSingleHop,
+        );
+        let sys = allow_hosts(&["s3.example.com"]);
+        {
+            let _guard = EngineContext::default().with(scope).enter();
+            let storage = OpenDAL::named("scoped-host".into(), sys.clone()).unwrap();
+            let req = Request::get("https://s3.example.com/key")
+                .body(Buffer::new())
+                .unwrap();
+            let resp = storage
+                .operator()
+                .base_context()
+                .http_transport()
+                .send(req)
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.into_body().to_vec(), b"ok");
+        }
+        assert!(scoped_called.load(Ordering::SeqCst));
+
+        let global_called = Arc::new(AtomicBool::new(false));
+        register_named_with(
+            "global-host",
+            memory_operator_with_host_transport(&global_called),
+            NamedTransport::HostSingleHop,
+        );
+        let storage = OpenDAL::named("global-host".into(), sys).unwrap();
         let req = Request::get("https://s3.example.com/key")
             .body(Buffer::new())
             .unwrap();
-        let resp = op.base_context().http_transport().send(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = storage
+            .operator()
+            .base_context()
+            .http_transport()
+            .send(req)
+            .await
+            .unwrap();
         assert_eq!(resp.into_body().to_vec(), b"ok");
-        assert!(called.load(Ordering::SeqCst));
+        assert!(global_called.load(Ordering::SeqCst));
+        assert!(unregister_named("global-host").is_some());
     }
 }
