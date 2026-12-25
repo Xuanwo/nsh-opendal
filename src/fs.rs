@@ -58,13 +58,19 @@ pub(crate) fn validate_fs_root(
         .access
         .authorize_file_with_paths(path, data_dir, &sys.paths, false)
         .map_err(|refusal| JsError::access_denied(refusal.to_string(), "fs", &raw_root))?;
+    let root = resolved.to_str().ok_or_else(|| {
+        JsError::Error("OpenDAL.open(\"fs\"): resolved `root` contains non-UTF-8 components".into())
+            .with_code("EINVAL")
+            .with("syscall", "open")
+            .with("path", raw_root.as_str())
+    })?;
     let read_only = sys
         .access
         .authorize_file_with_paths(path, data_dir, &sys.paths, true)
         .is_err();
 
     if read_only {
-        let meta = std::fs::metadata(&resolved).map_err(|err| {
+        let meta = std::fs::metadata(root).map_err(|err| {
             JsError::from(err)
                 .with("syscall", "open")
                 .with("path", raw_root.as_str())
@@ -79,15 +85,17 @@ pub(crate) fn validate_fs_root(
         }
     }
 
-    cfg.insert("root".into(), resolved.to_string_lossy().into_owned());
+    cfg.insert("root".into(), root.to_owned());
     Ok(read_only)
 }
 
-/// Enforces a read-only filesystem grant at the OpenDAL service boundary.
+/// Enforces a read-only filesystem grant for JS-opened fs operators.
 ///
-/// The layer both narrows the advertised capability and rejects every mutating
-/// operation before it reaches the underlying service, so callers cannot bypass
-/// the read-only grant through `Storage::operator()` or direct service calls.
+/// This layer wraps the composed OpenDAL service stack used by `Storage` and
+/// callers of the layered `Operator`: it narrows advertised capabilities and
+/// rejects mutating operations before they reach the inner service. It does
+/// not cover `Operator::base_service()`, which is OpenDAL's unlayered backend
+/// for trusted host plumbing.
 #[derive(Debug)]
 pub(crate) struct ReadOnlyFsLayer;
 

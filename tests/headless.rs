@@ -1,13 +1,16 @@
 //! End-to-end headless NSH integration tests covering both JS/QuickJS module
 //! consumption (`import { OpenDAL } from "nsh-opendal"`) and Rust components.
 
-#![cfg(feature = "memory")]
+#![cfg(any(feature = "memory", feature = "fs"))]
 
+#[cfg(feature = "memory")]
 use nsh_core::{element::Root, prelude::*};
 use nsh_engine::{Bundle, EngineConfig};
+#[cfg(feature = "memory")]
 use nsh_opendal::{opendal, register_named, unregister_named};
 use nsh_testing::Headless;
 
+#[cfg(feature = "memory")]
 fn start_js(code: &str) -> Headless {
     let bundle = Bundle::source(code.to_owned());
     let mut config = EngineConfig::new(bundle);
@@ -17,6 +20,7 @@ fn start_js(code: &str) -> Headless {
     app
 }
 
+#[cfg(feature = "memory")]
 #[test]
 fn js_open_memory_crud_list_and_streaming() {
     let mut app = start_js(
@@ -118,6 +122,7 @@ fn js_open_memory_crud_list_and_streaming() {
     app.wait_for("text:ok").unwrap();
 }
 
+#[cfg(feature = "memory")]
 #[test]
 fn js_error_codes_and_named_operator() {
     opendal::install_default();
@@ -192,6 +197,7 @@ fn js_error_codes_and_named_operator() {
     assert!(unregister_named("host-shared").is_some());
 }
 
+#[cfg(feature = "memory")]
 #[component]
 fn RustStorageDemo() -> impl IntoElement {
     let result = signal(String::from("idle"));
@@ -206,6 +212,7 @@ fn RustStorageDemo() -> impl IntoElement {
     view().child(text(move || result.get()))
 }
 
+#[cfg(feature = "memory")]
 #[test]
 fn rust_component_uses_opendal_on_nsh_tokio_runtime() {
     let mut app = Headless::start(EngineConfig::new(Root::of::<RustStorageDemo>())).unwrap();
@@ -226,13 +233,18 @@ mod fs_service {
 
     impl TempDir {
         fn new(label: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "nsh-opendal-fs-{}-{}-{label}",
-                std::process::id(),
-                NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
+            loop {
+                let path = std::env::temp_dir().join(format!(
+                    "nsh-opendal-fs-{}-{}-{label}",
+                    std::process::id(),
+                    NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+                ));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => panic!("create temp dir {}: {err}", path.display()),
+                }
+            }
         }
 
         fn path(&self) -> &Path {
@@ -273,7 +285,7 @@ mod fs_service {
 
     fn app_data(temp: &TempDir) -> PathBuf {
         let data = temp.path().join("appdata");
-        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir(&data).unwrap();
         data
     }
 
@@ -292,22 +304,28 @@ mod fs_service {
         import { OpenDAL } from "nsh-opendal";
 
         const status = signal("running");
-        try {
-          const store = OpenDAL.open("fs", {
-            root: __ROOT__,
-            atomic_write_dir: __ATOMIC__,
-          });
-          status.set("opened:" + store.scheme);
-        } catch (err) {
-          status.set((err.code ?? "") + ":" + (err.permission ?? ""));
+        const results = [];
+        for (const config of [
+          { root: __ROOT__, atomic_write_dir: __ATOMIC__ },
+          { root: __ROOT__, Atomic_Write_Dir: __ATOMIC__ },
+        ]) {
+          try {
+            const store = OpenDAL.open("fs", config);
+            store.dispose();
+            results.push("opened");
+          } catch (err) {
+            results.push((err.code ?? "") + ":" + (err.permission ?? ""));
+          }
         }
+        status.set(results.join(","));
         mount(() => View({ children: Text({ children: () => status() }) }));
         "#
         .replace("__ROOT__", &root_json)
         .replace("__ATOMIC__", &atomic_json);
 
         let mut app = start_js_with_access(&script, &app_data(&temp), &capabilities);
-        app.wait_for("text:ERR_ACCESS_DENIED:fs").unwrap();
+        app.wait_for("text:ERR_ACCESS_DENIED:fs,ERR_ACCESS_DENIED:fs")
+            .unwrap();
         assert!(root.is_dir());
         assert!(!atomic.exists(), "atomic_write_dir must not be created");
     }
@@ -336,10 +354,18 @@ mod fs_service {
               throw new Error("unexpected scheme: " + store.scheme);
             }
             const caps = store.capabilities();
-            if (caps.write || caps.delete || caps.createDir || caps.copy || caps.rename || caps.presignWrite) {
+            if (
+              caps.write !== false ||
+              caps.writeCanMulti !== false ||
+              caps.delete !== false ||
+              caps.createDir !== false ||
+              caps.copy !== false ||
+              caps.rename !== false ||
+              caps.presignWrite !== false
+            ) {
               throw new Error("read-only grants must advertise no mutations: " + JSON.stringify(caps));
             }
-            if (!caps.read || !caps.stat || !caps.list) {
+            if (caps.read !== true || caps.stat !== true || caps.list !== true) {
               throw new Error("read-only grants must keep reads: " + JSON.stringify(caps));
             }
 
@@ -468,7 +494,14 @@ mod fs_service {
           try {
             const store = OpenDAL.open("fs", { root: __ROOT__ });
             const caps = store.capabilities();
-            if (!caps.write || !caps.delete || !caps.createDir || !caps.copy || !caps.rename) {
+            if (
+              caps.write !== true ||
+              caps.writeCanMulti !== true ||
+              caps.delete !== true ||
+              caps.createDir !== true ||
+              caps.copy !== true ||
+              caps.rename !== true
+            ) {
               throw new Error("read-write grants must advertise mutations: " + JSON.stringify(caps));
             }
             await store.writeText("created.txt", "created");
@@ -501,5 +534,81 @@ mod fs_service {
             std::fs::read_to_string(root.join("created.txt")).unwrap(),
             "created"
         );
+    }
+
+    #[test]
+    fn js_fs_read_only_file_root_is_rejected_with_enotdir() {
+        let temp = TempDir::new("enotdir");
+        let root = temp.path().join("root-file");
+        std::fs::write(&root, "not a directory").unwrap();
+        let root_json = js_string(root.to_str().unwrap());
+        let capabilities = format!(r#"{{"fs":{{"read":[{root_json}]}}}}"#);
+        let script = r#"
+        import { mount, signal, Text, View } from "nsh";
+        import { OpenDAL } from "nsh-opendal";
+
+        const status = signal("running");
+        try {
+          OpenDAL.open("fs", { root: __ROOT__ });
+          status.set("opened");
+        } catch (err) {
+          status.set("err:" + (err.code ?? ""));
+        }
+        mount(() => View({ children: Text({ children: () => status() }) }));
+        "#
+        .replace("__ROOT__", &root_json);
+
+        let mut app = start_js_with_access(&script, &app_data(&temp), &capabilities);
+        app.wait_for("text:err:ENOTDIR").unwrap();
+        assert_eq!(std::fs::read_to_string(&root).unwrap(), "not a directory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn js_fs_rejects_non_utf8_host_root_without_creating_lossy_directory() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let temp = TempDir::new("non-utf8");
+        let host_dir = temp.path().join(OsString::from_vec(b"host-\xff".to_vec()));
+        std::fs::create_dir(&host_dir).unwrap();
+        let lossy = PathBuf::from(host_dir.to_string_lossy().into_owned());
+        assert_ne!(lossy, host_dir);
+        assert!(!lossy.exists());
+
+        let script = r#"
+        import { mount, signal, Text, View } from "nsh";
+        import { OpenDAL } from "nsh-opendal";
+
+        const status = signal("running");
+        try {
+          OpenDAL.open("fs", { root: "${dataDir}" });
+          status.set("opened");
+        } catch (err) {
+          status.set("err:" + (err.code ?? ""));
+        }
+        mount(() => View({ children: Text({ children: () => status() }) }));
+        "#;
+
+        for capabilities in [
+            r#"{"fs":{"read":["${dataDir}"]}}"#,
+            r#"{"fs":{"read":["${dataDir}"],"write":["${dataDir}"]}}"#,
+        ] {
+            let mut app = start_js_with_access(script, &host_dir, capabilities);
+            app.wait_for("text:err:EINVAL").unwrap();
+            assert!(
+                !lossy.exists(),
+                "OpenDAL must not create a lossy root directory"
+            );
+            let entries: Vec<_> = std::fs::read_dir(temp.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(
+                entries.len(),
+                1,
+                "unexpected directory created: {entries:?}"
+            );
+        }
     }
 }
