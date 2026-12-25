@@ -40,7 +40,7 @@ export interface PresignedRequest {
 export interface ReadOptions {
   /** Byte offset to start reading from (inclusive). */
   offset?: number | null;
-  /** Maximum number of bytes to read. Defaults to 64 MiB for `read` and `readText`. */
+  /** Maximum number of bytes to read. Defaults to 64 MiB for `read` and `readText`. An explicit length returns fewer bytes at EOF instead of failing; `length: 0` returns empty bytes. */
   length?: number | null;
   /** Optional ETag to pass as `If-Match`. */
   ifMatch?: string | null;
@@ -114,9 +114,9 @@ export interface WriteOptions {
 export interface OpenDALModule {
   /** Returns the OpenDAL service schemes compiled into this build (for example `["memory", "s3"]`). */
   availableServices(): (string)[];
-  /** Opens a storage operator for `scheme` with optional key-value `config`. Outbound HTTP requests enforce the app's `capabilities.network` grants on every request and redirect hop. For S3-compatible services, implicit host environment and EC2 metadata credential loading is disabled. */
+  /** Opens a storage operator for `scheme` with optional key-value `config`. Outbound HTTP requests enforce the app's `capabilities.network` grants on every request and redirect hop. Cloud services use only explicit inline credentials or anonymous access; host environment variables, local credential files, metadata endpoints, and external CLI tools are never read. Host-managed credentials should be registered as named operators from Rust and opened with `OpenDAL::named`. */
   open(scheme: string, config?: Record<string, string> | null): Storage;
-  /** Opens a storage operator previously registered by the Rust host via `nsh_opendal::register_named(name, operator)`. Rejects with `ENOENT` if no operator is registered under `name`. */
+  /** Opens a storage operator previously registered by the Rust host via `nsh_opendal::register_named(name, operator)` / `register_named_with`(crate::register_named_with), or in the current engine's `NamedOperators` scope when one was injected through the engine context. Default registrations use the built-in per-VM NSH HTTP client with manual redirects and per-hop checks, ignoring any transport on the operator's base context. Registrations explicitly opting into `NamedTransport::HostSingleHop` preserve their trusted host-configured HTTP transport (proxy, mTLS, or custom) and wrap it with this VM's per-hop `capabilities.network` checks. In builds without `http-client`, JS named HTTP requests are denied while local services and the stored Rust host operator remain usable. Rejects with `ENOENT` if no operator is registered under `name` in the applicable scope. */
   named(name: string): Storage;
 }
 
@@ -133,9 +133,9 @@ export declare class Storage {
   get root(): string;
   /** Capabilities supported by this operator. */
   capabilities(): StorageCapabilities;
-  /** Reads an object's bytes (up to `length` or 64 MiB by default). */
+  /** Reads an object's bytes (up to `length` or 64 MiB by default). An explicit `length` returns up to that many bytes and accepts EOF early; unbounded reads reject with `ERR_FS_FILE_TOO_LARGE` when the object exceeds the 64 MiB read limit. The returned bytes hold the VM's in-flight byte quota until JavaScript takes the result. */
   read(path: string, options?: ReadOptions | null): Promise<Uint8Array>;
-  /** Reads an object as UTF-8 text (up to `length` or 64 MiB by default). */
+  /** Reads an object as UTF-8 text (up to `length` or 64 MiB by default). Range and quota behavior matches `read`; invalid UTF-8 rejects with `EILSEQ`. */
   readText(path: string, options?: ReadOptions | null): Promise<string>;
   /** Writes raw bytes to `path`, creating or replacing the object. */
   write(path: string, data: Uint8Array, options?: WriteOptions | null): Promise<void>;
@@ -161,9 +161,9 @@ export declare class Storage {
   presignRead(path: string, expiresSecs: number): Promise<PresignedRequest>;
   /** Generates a presigned HTTP request for writing `path`, valid for `expiresSecs` seconds. */
   presignWrite(path: string, expiresSecs: number): Promise<PresignedRequest>;
-  /** Opens a streaming reader for `path` (reads in chunks via `next()`). */
+  /** Opens a streaming reader for `path` (reads in chunks via `next()`). Uses one opened stream per reader instead of reopening the path between chunks, so consistency against in-place mutations depends on the backend stream. Returns at most 1 MiB per `next()`. An explicit `length` returns at most that many bytes from `offset` and ends cleanly at EOF. See `Storage.read` for the shared range options. */
   openReader(path: string, options?: ReadOptions | null): Promise<StorageReader>;
-  /** Opens a streaming writer for `path`. Call `write()` / `writeText()` followed by `close()` to commit, or `abort()` to cancel. */
+  /** Opens a streaming writer for `path`. Call `write()` / `writeText()` followed by `close()` to commit, or `abort()` to cancel. A failed or cancelled `close()` blocks further writes and closes until `abort()` succeeds. A failed or cancelled `abort()` can be retried, and an abandoned writer starts a best-effort background abort when its final owner is dropped. */
   openWriter(path: string, options?: WriteOptions | null): Promise<StorageWriter>;
   /** Frees the Rust value now (else when the object is collected); the object throws after. */
   dispose(): void;
@@ -174,7 +174,7 @@ export declare class Storage {
 export declare class StorageReader {
   /** Made by the class's members only. */
   private constructor();
-  /** Reads the next chunk of bytes, or resolves with `null` at EOF or after `close()`. */
+  /** Reads the next chunk of at most 1 MiB, or resolves with `null` at EOF or after `close()`. Overlapping calls reject immediately with a `TypeError`. A quota failure drops the stream and fails this reader rather than retaining an oversized fetched chunk. */
   next(): Promise<Uint8Array | null>;
   /** Closes the reader and releases its underlying stream. */
   close(): Promise<void>;
@@ -191,9 +191,9 @@ export declare class StorageWriter {
   write(data: Uint8Array): Promise<void>;
   /** Appends UTF-8 text to the writer. Call `close()` to commit. */
   writeText(text: string): Promise<void>;
-  /** Commits the written object and closes the writer. */
+  /** Commits the written object and closes the writer. A failed or cancelled close keeps the writer available for `abort()`, but rejects writes and further closes until `abort()` succeeds. */
   close(): Promise<void>;
-  /** Aborts the in-progress write and discards uncommitted uploads where supported by the backend. */
+  /** Aborts the in-progress write and discards uncommitted uploads where supported by the backend. A failed or cancelled abort can be retried. */
   abort(): Promise<void>;
   /** Frees the Rust value now (else when the object is collected); the object throws after. */
   dispose(): void;
