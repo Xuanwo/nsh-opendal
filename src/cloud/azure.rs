@@ -15,9 +15,9 @@ use http::header::{
     HeaderName, HeaderValue, IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_UNMODIFIED_SINCE, RANGE,
 };
 use opendal::raw::{
-    BytesRange, HttpTransportCache, OpRead, Operation, PresignedRequest, RpPresign,
-    ServiceOperation, build_absolute_path, new_request_build_error, new_request_sign_error,
-    percent_encode_path, reqsign_context,
+    HttpTransportCache, OpRead, Operation, PresignedRequest, RpPresign, ServiceOperation,
+    build_absolute_path, new_request_build_error, new_request_sign_error, percent_encode_path,
+    reqsign_context,
 };
 use opendal::reqsign_core::{
     Context, Granter, NoopCommandExecute, NoopEnv, NoopFileRead, SignRequest,
@@ -27,7 +27,7 @@ use opendal::services::reqsign_azure_storage::{
     ClientSecretCredentialProvider, Credential, RequestSigner, UserDelegationSasGrant,
     UserDelegationSasGranter, UserDelegationSasPermissions,
 };
-use opendal::{Buffer, Error, ErrorKind, OperationContext, Result};
+use opendal::{Buffer, BytesRange, Error, ErrorKind, OperationContext, Result};
 
 use super::IsolatedProvider;
 
@@ -175,7 +175,7 @@ impl UserDelegationEngine {
             .await
             .map_err(|err| new_request_sign_error(err.into()))?;
 
-        let (mut parts, body) = req.into_parts();
+        let (mut parts, _body) = req.into_parts();
         self.request_signer
             .sign_request(&self.sign_ctx, &mut parts, Some(&credential), None)
             .await

@@ -4,12 +4,13 @@
 use std::fmt;
 use std::sync::Arc;
 
+use opendal::OperationContext;
 #[cfg(feature = "azblob")]
 use opendal::raw::PresignOperation;
 use opendal::raw::{
     Layer, OpCompose, OpCopy, OpCreateDir, OpList, OpPresign, OpRead, OpRename, OpRestore, OpStat,
-    OpWrite, OperationContext, RpCreateDir, RpPresign, RpRename, RpRestore, RpStat, Service,
-    ServiceInfo, Servicer, oio,
+    OpWrite, RpCreateDir, RpPresign, RpRename, RpRestore, RpStat, Service, ServiceInfo, Servicer,
+    oio,
 };
 use opendal::{Capability, Hints, Result};
 

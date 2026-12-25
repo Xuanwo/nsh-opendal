@@ -826,21 +826,27 @@ fn open_azblob(cfg: &BTreeMap<String, String>) -> Result<Operator, JsError> {
             sas_token.is_some(),
             client_secret_settings.is_some(),
         )
-        .map(|account| {
-            azure::UserDelegationEngine::new(
-                account,
-                config.container.clone(),
-                opendal::raw::normalize_root(config.root.as_deref().unwrap_or("")),
-                config
-                    .endpoint
-                    .as_deref()
-                    .unwrap_or("")
-                    .trim_end_matches('/')
-                    .to_owned(),
-                client_secret_settings
-                    .expect("eligible user delegation requires client secret settings"),
-                azure::build_sse_headers(&config),
-            )
+        .and_then(|account| {
+            client_secret_settings.as_ref().map(|settings| {
+                azure::UserDelegationEngine::new(
+                    account,
+                    config.container.clone(),
+                    opendal::raw::normalize_root(config.root.as_deref().unwrap_or("")),
+                    config
+                        .endpoint
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim_end_matches('/')
+                        .to_owned(),
+                    azure::ClientSecretSettings {
+                        tenant_id: settings.tenant_id.clone(),
+                        client_id: settings.client_id.clone(),
+                        client_secret: settings.client_secret.clone(),
+                        authority_host: settings.authority_host.clone(),
+                    },
+                    azure::build_sse_headers(&config),
+                )
+            })
         })
     };
 
@@ -1125,7 +1131,7 @@ mod tests {
         ] {
             let op = open_from_js("r2", cfg, &sys).unwrap();
             assert_eq!(op.info().scheme(), "r2");
-            assert_eq!(op.info().name().as_ref(), "example-bucket");
+            assert_eq!(&*op.info().name(), "example-bucket");
             let capability = op.info().capability();
             assert!(capability.read());
             assert!(capability.write());
@@ -1137,7 +1143,13 @@ mod tests {
             assert!(uri.contains(expected_host), "{uri}");
             assert!(uri.contains(expected_path), "{uri}");
             assert!(uri.contains("explicit-r2-ak"), "{uri}");
-            assert!(uri.contains("auto/s3/aws4_request"), "{uri}");
+            let parsed = url::Url::parse(&uri).unwrap();
+            let credential = parsed
+                .query_pairs()
+                .find(|(name, _)| name == "X-Amz-Credential")
+                .map(|(_, value)| value.into_owned())
+                .unwrap();
+            assert!(credential.contains("/auto/s3/aws4_request"), "{credential}");
             assert!(uri.contains("test.txt"), "{}", req.uri().path());
             if expected_host == "r2.example.invalid" {
                 assert!(uri.contains("temporary-r2-token"), "{uri}");
@@ -1944,7 +1956,7 @@ mod tests {
                 .header("content-type", content_type)
                 .body(HttpBody::new(
                     stream::iter([Ok(Buffer::from(body.into_bytes()))]),
-                    Some(len),
+                    Some(len as u64),
                 ))
                 .map_err(|err| Error::new(ErrorKind::Unexpected, "mock response").set_source(err))
         }
@@ -1993,9 +2005,9 @@ mod tests {
         assert!(!op.info().capability().presign_write());
 
         let mock = MockAzureTransport::default();
+        let base_context = op.base_context().clone();
         let op = op.with_context(
-            op.base_context()
-                .with_http_transport(opendal::HttpTransporter::new(mock.clone())),
+            base_context.with_http_transport(opendal::HttpTransporter::new(mock.clone())),
         );
 
         let first =
