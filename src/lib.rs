@@ -1,19 +1,25 @@
 //! Unified cloud and object storage for Native Shell (NSH) apps, powered by
 //! [Apache OpenDAL](https://opendal.apache.org) (an nshm).
 //!
-//! `nsh-opendal` exposes Apache OpenDAL to both TSX and Rust Native Shell apps
-//! through NSH's `#[native_module]` and `#[class]` machinery:
+//! `nsh-opendal` is a thin Apache OpenDAL binding for NSH 0.11 (targeting
+//! OpenDAL 0.60) exposed to both TSX and Rust apps through NSH's
+//! `#[native_module]` and `#[class]` machinery:
 //!
-//! - **From TSX**: `import { OpenDAL, Storage } from "nsh-opendal"` to open
-//!   any enabled storage service (`memory`, `s3`, `r2`, `oss`, `gcs`,
-//!   `azblob`, `webdav`, `http`, `gdrive`, `dropbox`, `onedrive`, `github`,
-//!   `fs`), or open a host-registered storage by name via `OpenDAL.named(...)`
-//!   so cloud credentials never enter JavaScript.
-//! - **From Rust**: construct any [`opendal::Operator`], wrap it with
-//!   [`Storage::from_operator`], register named operators with
-//!   [`register_named`] or per-engine [`NamedOperators`], or enable the
-//!   `updater` feature to serve private NSH OTA and extension updates from
-//!   OpenDAL via [`updater::UpdaterRouter`].
+//! - **From TSX**: `import { OpenDAL } from "nsh-opendal"` to open any
+//!   enabled storage service (`memory`, `s3`, `r2`, `oss`, `gcs`, `azblob`,
+//!   `webdav`, `http`, `gdrive`, `dropbox`, `onedrive`, `github`, `fs`) via
+//!   `OpenDAL.open(scheme, config)`, or open a host-registered storage by name
+//!   via `OpenDAL.named(name)` so cloud credentials and custom OpenDAL layers
+//!   stay in Rust.
+//! - **From Rust**: reuse the re-exported [`opendal`] crate directly, wrap any
+//!   [`opendal::Operator`] with [`Storage::from_operator`], register named
+//!   operators globally with [`register_named`] or per-engine with
+//!   [`NamedOperators`], or enable the `updater` feature to serve private NSH
+//!   OTA and extension updates via [`updater::UpdaterRouter`].
+//!
+//! `OpenDAL.open` delegates directly to [`opendal::Operator::via_iter`] and
+//! HTTP-backed features use OpenDAL's built-in `reqwest` HTTP transport, with
+//! no hidden quotas or binding-level policy layers.
 
 mod error;
 mod service;
