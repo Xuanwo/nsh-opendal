@@ -24,7 +24,11 @@ impl OpenDAL {
         service::available_services()
     }
 
-    /// Opens a storage operator for `scheme` with optional key-value `config`.
+    /// Opens a storage operator for `scheme` with optional key-value `config`
+    /// passed directly to `opendal::Operator::via_iter`. Enabled schemes come
+    /// from Cargo features (`memory`, `s3`, `r2`, `oss`, `gcs`, `azblob`,
+    /// `webdav`, `http`, `gdrive`, `dropbox`, `onedrive`, `github`, `fs`);
+    /// uncompiled schemes throw `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`.
     pub fn open(
         scheme: String,
         config: Option<BTreeMap<String, String>>,
@@ -33,11 +37,11 @@ impl OpenDAL {
         Ok(Storage::from_operator(op))
     }
 
-    /// Opens a storage operator previously registered by the Rust host via
+    /// Opens a storage operator registered from Rust via
     /// `nsh_opendal::register_named(name, operator)` or an engine-scoped
-    /// `NamedOperators` registry.
-    ///
-    /// Rejects with `ENOENT` if no operator is registered under `name`.
+    /// `NamedOperators` registry. Prefer this over `open()` when keeping cloud
+    /// credentials or custom OpenDAL layers out of JavaScript. Throws `ENOENT`
+    /// if no operator is registered under `name`.
     pub fn named(name: String) -> Result<Storage, JsError> {
         let Some(op) = service::resolve_named(&name) else {
             return Err(
@@ -90,7 +94,8 @@ pub struct ListOptions {
     pub recursive: Option<bool>,
     /// Maximum number of entries to return.
     pub limit: Option<u32>,
-    /// Return entries lexicographically after this key.
+    /// Return entries lexicographically after this key (pass the last entry's
+    /// `path` from a previous `list()` call to paginate).
     pub start_after: Option<String>,
 }
 
@@ -305,7 +310,8 @@ impl Storage {
         }))
     }
 
-    /// Lists entries under `path`.
+    /// Lists entries under `path`. Pass `{ limit, startAfter }` to paginate
+    /// large prefixes, and `{ recursive: true }` for all descendants.
     pub fn list(
         &self,
         path: String,
@@ -381,7 +387,9 @@ impl Storage {
     }
 
     /// Generates a presigned HTTP request for reading `path`, valid for
-    /// `expiresSecs` seconds.
+    /// `expiresSecs` seconds. Rejects with `ENOTSUP` on backends without
+    /// presign support (check `capabilities().presignRead`, or fall back to
+    /// `read()` with a Blob URL).
     pub fn presign_read(
         &self,
         path: String,
@@ -404,7 +412,8 @@ impl Storage {
     }
 
     /// Generates a presigned HTTP request for writing `path`, valid for
-    /// `expiresSecs` seconds.
+    /// `expiresSecs` seconds. Rejects with `ENOTSUP` on backends without
+    /// presign support (check `capabilities().presignWrite`).
     pub fn presign_write(
         &self,
         path: String,
@@ -426,7 +435,8 @@ impl Storage {
         }))
     }
 
-    /// Opens a streaming reader for `path` (reads in chunks via `next()`).
+    /// Opens a streaming reader for `path` (reads chunks sequentially via
+    /// `next()`). Prefer this over `read()` for large objects.
     pub fn open_reader(
         &self,
         path: String,
@@ -440,7 +450,8 @@ impl Storage {
     }
 
     /// Opens a streaming writer for `path`. Call `write()` / `writeText()`
-    /// followed by `close()` to commit, or `abort()` to cancel.
+    /// followed by `close()` to commit, or `abort()` to cancel. Prefer this
+    /// over `write()` for large uploads.
     pub fn open_writer(
         &self,
         path: String,

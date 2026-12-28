@@ -22,7 +22,7 @@ export interface ListOptions {
   recursive?: boolean | null;
   /** Maximum number of entries to return. */
   limit?: number | null;
-  /** Return entries lexicographically after this key. */
+  /** Return entries lexicographically after this key (pass the last entry's `path` from a previous `list()` call to paginate). */
   startAfter?: string | null;
 }
 
@@ -114,9 +114,9 @@ export interface WriteOptions {
 export interface OpenDALModule {
   /** Returns the OpenDAL service schemes compiled into this build (for example `["memory", "s3"]`). */
   availableServices(): (string)[];
-  /** Opens a storage operator for `scheme` with optional key-value `config`. */
+  /** Opens a storage operator for `scheme` with optional key-value `config` passed directly to `opendal::Operator::via_iter`. Enabled schemes come from Cargo features (`memory`, `s3`, `r2`, `oss`, `gcs`, `azblob`, `webdav`, `http`, `gdrive`, `dropbox`, `onedrive`, `github`, `fs`); uncompiled schemes throw `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. */
   open(scheme: string, config?: Record<string, string> | null): Storage;
-  /** Opens a storage operator previously registered by the Rust host via `nsh_opendal::register_named(name, operator)` or an engine-scoped `NamedOperators` registry. Rejects with `ENOENT` if no operator is registered under `name`. */
+  /** Opens a storage operator registered from Rust via `nsh_opendal::register_named(name, operator)` or an engine-scoped `NamedOperators` registry. Prefer this over `open()` when keeping cloud credentials or custom OpenDAL layers out of JavaScript. Throws `ENOENT` if no operator is registered under `name`. */
   named(name: string): Storage;
 }
 
@@ -145,7 +145,7 @@ export declare class Storage {
   stat(path: string): Promise<Stat>;
   /** Returns whether `path` exists. */
   exists(path: string): Promise<boolean>;
-  /** Lists entries under `path`. */
+  /** Lists entries under `path`. Pass `{ limit, startAfter }` to paginate large prefixes, and `{ recursive: true }` for all descendants. */
   list(path: string, options?: ListOptions | null): Promise<(Entry)[]>;
   /** Deletes a single object or empty directory at `path`. */
   delete(path: string): Promise<void>;
@@ -157,13 +157,13 @@ export declare class Storage {
   copy(from: string, to: string): Promise<void>;
   /** Renames (moves) an object from `from` to `to`. */
   rename(from: string, to: string): Promise<void>;
-  /** Generates a presigned HTTP request for reading `path`, valid for `expiresSecs` seconds. */
+  /** Generates a presigned HTTP request for reading `path`, valid for `expiresSecs` seconds. Rejects with `ENOTSUP` on backends without presign support (check `capabilities().presignRead`, or fall back to `read()` with a Blob URL). */
   presignRead(path: string, expiresSecs: number): Promise<PresignedRequest>;
-  /** Generates a presigned HTTP request for writing `path`, valid for `expiresSecs` seconds. */
+  /** Generates a presigned HTTP request for writing `path`, valid for `expiresSecs` seconds. Rejects with `ENOTSUP` on backends without presign support (check `capabilities().presignWrite`). */
   presignWrite(path: string, expiresSecs: number): Promise<PresignedRequest>;
-  /** Opens a streaming reader for `path` (reads in chunks via `next()`). */
+  /** Opens a streaming reader for `path` (reads chunks sequentially via `next()`). Prefer this over `read()` for large objects. */
   openReader(path: string, options?: ReadOptions | null): Promise<StorageReader>;
-  /** Opens a streaming writer for `path`. Call `write()` / `writeText()` followed by `close()` to commit, or `abort()` to cancel. */
+  /** Opens a streaming writer for `path`. Call `write()` / `writeText()` followed by `close()` to commit, or `abort()` to cancel. Prefer this over `write()` for large uploads. */
   openWriter(path: string, options?: WriteOptions | null): Promise<StorageWriter>;
   /** Frees the Rust value now (else when the object is collected); the object throws after. */
   dispose(): void;

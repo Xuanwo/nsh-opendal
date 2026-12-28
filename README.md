@@ -5,57 +5,30 @@
 
 Unified cloud and object storage for [Native Shell (NSH)](https://github.com/longbridge/nsh) apps, powered by [Apache OpenDAL](https://opendal.apache.org).
 
-Read, write, stream, list, and presign objects across S3, Cloudflare R2, Aliyun OSS, GCS, Azure Blob, WebDAV, HTTP, Google Drive, Dropbox, OneDrive, GitHub, local filesystem, and in-memory storage — with one API across TSX and Rust.
+Read, write, stream, list, and presign objects across S3, Cloudflare R2, MinIO, Aliyun OSS, GCS, Azure Blob, WebDAV, HTTP, Google Drive, Dropbox, OneDrive, GitHub, local filesystem, and in-memory storage — with one API from TSX and Rust.
 
-It is an [nshm](https://longbridge.github.io/nsh/docs/nshm), so a TSX app needs no Rust code of its own.
+It is an [nshm](https://longbridge.github.io/nsh/docs/nshm), so a TSX app needs no Rust code of its own. `nsh-opendal` 0.0.2 targets **NSH 0.11** and **Apache OpenDAL 0.60**.
 
-`nsh-opendal` 0.0.2 targets NSH 0.11 and Apache OpenDAL 0.60.
+## Quick start
 
-## Features
-
-Only the services you enable are compiled into your app:
-
-| Feature | Default | What it enables |
-|---|---|---|
-| `memory` | yes | In-memory storage (`"memory"`) |
-| `s3` | no | Amazon S3 and S3-compatible services (`"s3"`) |
-| `r2` | no | Cloudflare R2 (`"r2"`) |
-| `oss` | no | Aliyun OSS (`"oss"`) |
-| `gcs` | no | Google Cloud Storage (`"gcs"`) |
-| `azblob` | no | Azure Blob Storage (`"azblob"`) |
-| `webdav` | no | WebDAV (`"webdav"`) |
-| `http` | no | Read-only HTTP (`"http"`) |
-| `gdrive` | no | Google Drive (`"gdrive"`) |
-| `dropbox` | no | Dropbox (`"dropbox"`) |
-| `onedrive` | no | Microsoft OneDrive (`"onedrive"`) |
-| `github` | no | GitHub repository contents (`"github"`) |
-| `fs` | no | Local filesystem (`"fs"`) |
-| `updater` | no | `nsh_opendal::updater::UpdaterRouter` for private OTA / extension updates via `nsh/updater` |
-
-## Install
+Install with the storage features your app uses (only `memory` is enabled by default):
 
 ```sh
 nsh add nsh-opendal --features s3
 ```
 
-Or directly from GitHub:
+Or from GitHub:
 
 ```sh
 nsh add github:native-shell/nsh-opendal --features s3
 ```
 
-Enable multiple backends as needed, for example `--features s3,r2,webdav`.
-
-## Use from TSX
+Open a storage and read/write from TSX:
 
 ```tsx
 import { OpenDAL } from "nsh-opendal";
 
-// Inspect services compiled into this build.
-console.log(OpenDAL.availableServices());
-
-// Open a storage operator directly (config keys match OpenDAL's service config):
-const storage = OpenDAL.open("s3", {
+const store = OpenDAL.open("s3", {
   bucket: "my-bucket",
   region: "us-east-1",
   endpoint: "https://s3.us-east-1.amazonaws.com",
@@ -63,53 +36,108 @@ const storage = OpenDAL.open("s3", {
   secret_access_key: "...",
 });
 
-// Read, write, stat, and list:
-await storage.writeText("notes/hello.txt", "Hello from NSH + OpenDAL!");
-const text = await storage.readText("notes/hello.txt");
-const slice = await storage.read("notes/hello.txt", { offset: 0, length: 5 });
-const info = await storage.stat("notes/hello.txt");
-const entries = await storage.list("notes/", { recursive: true });
-
-// Check backend capabilities at runtime:
-const caps = storage.capabilities();
-if (caps.copy) {
-  await storage.copy("notes/hello.txt", "notes/hello-copy.txt");
-}
-
-// Stream large objects in chunks:
-const writer = await storage.openWriter("logs/session.log");
-await writer.writeText("line 1\n");
-await writer.writeText("line 2\n");
-await writer.close();
-
-const reader = await storage.openReader("logs/session.log");
-for (;;) {
-  const chunk = await reader.next();
-  if (chunk === null) break;
-  // chunk is a Uint8Array
-}
-await reader.close();
-
-// Display private images without exposing credentials to <Image>:
-// Option A: presigned URL
-const signed = await storage.presignRead("avatars/alice.png", 300);
-// <Image src={signed.url} />
-
-// Option B: read bytes into a Blob URL
-const bytes = await storage.read("avatars/alice.png");
-const url = URL.createObjectURL(new Blob([bytes], { type: "image/png" }));
-// <Image src={url} /> — call URL.revokeObjectURL(url) on cleanup
-
-storage.dispose();
+await store.writeText("notes/hello.txt", "Hello from NSH + OpenDAL!");
+const text = await store.readText("notes/hello.txt");
+const entries = await store.list("notes/", { recursive: true });
+store.dispose();
 ```
 
-### Host-managed named storages
+## Common tasks
 
-To keep cloud credentials or custom OpenDAL layers (retry, timeout, logging, caching) in Rust, construct an `opendal::Operator` in Rust and register it by name:
+### Connect to R2, MinIO, OSS, or WebDAV
+
+`OpenDAL.open(scheme, config)` forwards `config` directly to `opendal::Operator::via_iter` (all values are strings):
+
+```tsx
+// Cloudflare R2 (--features r2)
+const r2 = OpenDAL.open("r2", {
+  bucket: "my-bucket",
+  account_id: "<cloudflare-account-id>",
+  access_key_id: "...",
+  secret_access_key: "...",
+});
+
+// MinIO / self-hosted S3 (--features s3)
+const minio = OpenDAL.open("s3", {
+  bucket: "my-bucket",
+  region: "us-east-1",
+  endpoint: "http://127.0.0.1:9000",
+  access_key_id: "minioadmin",
+  secret_access_key: "minioadmin",
+  enable_virtual_host_style: "false",
+});
+
+// Aliyun OSS (--features oss)
+const oss = OpenDAL.open("oss", {
+  bucket: "my-bucket",
+  endpoint: "https://oss-cn-hangzhou.aliyuncs.com",
+  access_key_id: "...",
+  access_key_secret: "...",
+});
+
+// WebDAV (--features webdav)
+const dav = OpenDAL.open("webdav", {
+  endpoint: "https://dav.example.com/remote.php/dav/files/alice",
+  username: "alice",
+  password: "...",
+});
+```
+
+See [skills/nsh-opendal/references/services.md](skills/nsh-opendal/references/services.md) for all 13 services and their exact OpenDAL 0.60 config keys.
+
+### Stream large objects
+
+Use `openWriter` and `openReader` to avoid buffering large files in memory:
+
+```tsx
+const writer = await store.openWriter("logs/session.log");
+try {
+  await writer.writeText("line 1\n");
+  await writer.writeText("line 2\n");
+  await writer.close();
+} catch (err) {
+  await writer.abort();
+  throw err;
+} finally {
+  writer.dispose();
+}
+
+const reader = await store.openReader("logs/session.log");
+try {
+  for (;;) {
+    const chunk = await reader.next();
+    if (chunk === null) break;
+    // chunk is a Uint8Array
+  }
+} finally {
+  await reader.close();
+  reader.dispose();
+}
+```
+
+### Display private images in `<Image>`
+
+Use `presignRead` when the backend supports presigning (S3, R2, OSS, GCS, Azblob), or fall back to reading bytes into a Blob URL (for WebDAV, Dropbox, GitHub, etc.):
+
+```tsx
+if (store.capabilities().presignRead) {
+  const { url } = await store.presignRead("avatars/alice.png", 300);
+  // <Image src={url} />
+} else {
+  const bytes = await store.read("avatars/alice.png");
+  const url = URL.createObjectURL(new Blob([bytes], { type: "image/png" }));
+  // <Image src={url} /> — call URL.revokeObjectURL(url) on cleanup
+}
+```
+
+### Keep credentials and layers in Rust (`OpenDAL.named`)
+
+To keep cloud secrets out of JavaScript or attach custom OpenDAL layers (`RetryLayer`, `TimeoutLayer`, `LoggingLayer`), build the `opendal::Operator` in Rust and register it by name:
 
 ```rust
 use nsh_opendal::{opendal, register_named};
 
+opendal::install_default();
 let op = opendal::Operator::via_iter("s3", [
     ("bucket", "my-bucket"),
     ("region", "us-east-1"),
@@ -117,7 +145,7 @@ let op = opendal::Operator::via_iter("s3", [
 register_named("uploads", op);
 ```
 
-Then open it from TSX without passing credentials:
+Then open it from TSX without credentials:
 
 ```tsx
 import { OpenDAL } from "nsh-opendal";
@@ -126,7 +154,7 @@ const uploads = OpenDAL.named("uploads");
 const data = await uploads.read("reports/q4.pdf");
 ```
 
-In a process running multiple NSH engines, inject a per-engine `NamedOperators` scope via `EngineConfig::context`:
+In a process running multiple NSH engines, inject an engine-scoped `NamedOperators` via `EngineConfig::context`:
 
 ```rust
 use nsh_core::element::EngineContext;
@@ -139,7 +167,7 @@ let context = EngineContext::default().with(named);
 
 When an engine has a scoped `NamedOperators`, `OpenDAL.named` reads only from that scope and does not fall back to the process-wide table.
 
-## Use from Rust
+### Use from Rust
 
 `nsh add nsh-opendal` works for Rust NSH apps too, or add `nsh-opendal` to `Cargo.toml`. `nsh_opendal::opendal` re-exports Apache OpenDAL directly, and `Storage::from_operator` wraps any `opendal::Operator`:
 
@@ -162,7 +190,7 @@ fn CloudGreeting() -> impl IntoElement {
 }
 ```
 
-## Private OTA and extension updates (`updater` feature)
+### Private OTA and extension updates (`updater` feature)
 
 Enable the `updater` feature to serve NSH's `nsh/updater` downloads (app archives, APKs, OTA `.nshpkg`, extension `.nshpkg`, delta patches, manifests, and signatures) from a private OpenDAL backend while keeping NSH's Ed25519 signature and SHA-256 verification intact:
 
@@ -182,7 +210,28 @@ fn native(registry: &mut Registry) {
 }
 ```
 
-NSH's updater requires `https:` URLs in `nsh.json` and manifests; `UpdaterRouter` matches only explicitly registered origins and prefixes, percent-decodes each path segment once, rejects traversal segments (`..`), supports range resume and `If-Match`, and maps permanent 403/404 errors to exact `"HTTP 403"` / `"HTTP 404"` strings so NSH's updater does not retry them.
+`UpdaterRouter` matches only explicitly registered origins and prefixes, percent-decodes each path segment once, rejects traversal segments (`..`), supports range resume and `If-Match`, and maps permanent 403/404 errors to exact `"HTTP 403"` / `"HTTP 404"` strings so NSH's updater does not retry them.
+
+## Features
+
+Only the features you enable are compiled into your app:
+
+| Feature | Default | What it enables |
+|---|---|---|
+| `memory` | yes | In-memory storage (`"memory"`) |
+| `s3` | no | Amazon S3 and S3-compatible services (`"s3"`) |
+| `r2` | no | Cloudflare R2 (`"r2"`) |
+| `oss` | no | Aliyun OSS (`"oss"`) |
+| `gcs` | no | Google Cloud Storage (`"gcs"`) |
+| `azblob` | no | Azure Blob Storage (`"azblob"`) |
+| `webdav` | no | WebDAV (`"webdav"`) |
+| `http` | no | Read-only HTTP (`"http"`) |
+| `gdrive` | no | Google Drive (`"gdrive"`) |
+| `dropbox` | no | Dropbox (`"dropbox"`) |
+| `onedrive` | no | Microsoft OneDrive (`"onedrive"`) |
+| `github` | no | GitHub repository contents (`"github"`) |
+| `fs` | no | Local filesystem (`"fs"`) |
+| `updater` | no | `nsh_opendal::updater::UpdaterRouter` for private OTA / extension updates |
 
 ## Error codes
 
@@ -192,7 +241,7 @@ OpenDAL failures reject with an `Error` carrying Node/NSH-style `code`, `syscall
 |---|---|
 | `ENOENT` | Object or named operator not found |
 | `EACCES` | Permission denied by storage backend |
-| `EEXIST` | Target already exists (for example `ifNotExists: true`) |
+| `EEXIST` | Target already exists (`ifNotExists: true`) |
 | `EISDIR` / `ENOTDIR` | Entry type mismatch |
 | `ENOTSUP` | Operation not supported by the selected backend |
 | `EINVAL` | Invalid configuration, same-file operation, or closed writer |
@@ -202,11 +251,16 @@ OpenDAL failures reject with an `Error` carrying Node/NSH-style `code`, `syscall
 | `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` | Requested scheme was not enabled at compile time |
 | `EIO` | Other backend or transport error |
 
+## Agent skill
+
+This repository ships an agent skill in [`skills/nsh-opendal/`](skills/nsh-opendal/SKILL.md) (alongside service config and API references) for coding agents working on NSH apps with `nsh-opendal`.
+
 ## Good to know
 
-- **Thin binding by design.** `OpenDAL.open(scheme, config)` delegates directly to `opendal::Operator::via_iter` and uses OpenDAL's built-in `reqwest` HTTP transport. There are no hardcoded read/list/in-flight byte limits and no binding-level network, filesystem, or credential interception. If your app needs custom layers, timeouts, or host-managed credentials, construct the `Operator` in Rust and expose it through `register_named` or `NamedOperators`.
+- **Thin binding by design.** `OpenDAL.open(scheme, config)` delegates directly to `opendal::Operator::via_iter` and uses OpenDAL's built-in `reqwest` HTTP transport. There are no hardcoded read/list/in-flight byte limits and no binding-level network, filesystem, or credential interception.
+- **Platforms and Web target.** Native desktop (macOS, Windows, Linux) and mobile (iOS, Android) targets are supported. HTTP-backed services use native `reqwest` + Tokio; if your app also packages for `--target web`, scope `nsh-opendal` to native `"targets"` in `nsh.json` with a web alias shim.
 - **Range reads.** An explicit `length` in `read` / `readText` / `openReader` returns up to `length` bytes and stops cleanly at EOF rather than failing on shorter objects; `length: 0` returns empty bytes.
-- **Streaming reader and writer lifecycle.** `StorageReader.next()` rejects overlapping calls immediately with a `TypeError`. On `StorageWriter`, a failed or cancelled `close()` keeps the writer available for `abort()` while blocking further writes and closes until `abort()` succeeds; dropping an unclosed writer starts a best-effort background `abort()` when opened on a Tokio runtime.
+- **Streaming lifecycle.** `StorageReader.next()` rejects overlapping calls immediately with a `TypeError`. On `StorageWriter`, a failed or cancelled `close()` keeps the writer available for `abort()` while blocking further writes and closes until `abort()` succeeds; dropping an unclosed writer starts a best-effort background `abort()` when opened on a Tokio runtime.
 - **Feature compatibility with NSH JS crypto.** `s3`, `r2`, and `oss` enable only `reqsign`'s default HMAC signer so they resolve cleanly alongside `nsh-engine`'s default `js` feature. `gcs`, `gdrive`, and `azblob` enable `opendal/reqsign-rustcrypto`, which currently requires `rsa 0.10.0` (conflicting with `nsh-js`'s `crypto` feature on `rsa 0.10.0-rc.19`).
 
 ## License
