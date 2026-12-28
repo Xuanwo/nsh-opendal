@@ -3,8 +3,9 @@
 //! NSH 0.11 has no API to cancel a running `Later` task from JavaScript.
 //! `AbortSignal` therefore listens for the standard `abort` event and races the
 //! operation future against that notification. Dropping the losing operation
-//! future cancels cooperative async work; an already-sent backend request may
-//! still complete on the service.
+//! future cancels cooperative async work; an already-started blocking `fs`
+//! operation, remote request, or multipart copy/upload may still progress or
+//! leave remote state without rollback.
 
 use std::{
     future::{Future, poll_fn},
@@ -140,6 +141,10 @@ impl JsValue for AbortSignal {
             if value.field("addEventListener")?.get().is_nullish() {
                 return Err(value.expected("an AbortSignal"));
             }
+            // A custom addEventListener can register the listener and then
+            // throw. Use the prepared removal callback so the failed setup
+            // does not retain a listener.
+            detach.post(());
             return Err(err);
         }
 
@@ -164,7 +169,8 @@ pub(crate) fn aborted() -> JsError {
 /// Runs `work` cooperatively until it completes or `signal` aborts.
 ///
 /// Dropping the operation future on abort drops pending OpenDAL work. It does
-/// not roll back a request already accepted by a remote service.
+/// not stop already-started blocking `fs` work or roll back a request or
+/// multipart copy/upload already accepted by a remote service.
 pub(crate) async fn with_signal<T, F>(
     mut signal: Option<AbortSignal>,
     work: F,
@@ -183,15 +189,171 @@ where
     let mut work = pin!(work);
     let mut wait = pin!(signal.wait());
     poll_fn(|cx| {
-        if let Poll::Ready(result) = work.as_mut().poll(cx) {
-            signal.detach();
-            return Poll::Ready(result);
-        }
-        if wait.as_mut().poll(cx).is_ready() {
+        // Poll cancellation first on every wake: when the abort listener and
+        // the work future become ready together, the operation must not make
+        // post-abort progress. Polling the wait future also registers its waker
+        // before the work future sinks a pending poll.
+        if wait.as_mut().poll(cx).is_ready() || signal.is_aborted() {
             signal.detach();
             return Poll::Ready(Err(aborted()));
         }
-        Poll::Pending
+        match work.as_mut().poll(cx) {
+            Poll::Ready(_) if signal.is_aborted() => {
+                signal.detach();
+                Poll::Ready(Err(aborted()))
+            }
+            Poll::Ready(result) => {
+                signal.detach();
+                Poll::Ready(result)
+            }
+            Poll::Pending => Poll::Pending,
+        }
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::Wake;
+
+    #[derive(Default)]
+    struct TrackingWake(AtomicUsize);
+
+    impl Wake for TrackingWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Default)]
+    struct WorkState {
+        started: AtomicBool,
+        ready: AtomicBool,
+        progressed: AtomicBool,
+        wrote: AtomicBool,
+    }
+
+    struct StepWork {
+        state: Arc<WorkState>,
+    }
+
+    impl Future for StepWork {
+        type Output = Result<&'static str, JsError>;
+
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let state = &self.state;
+            if !state.started.swap(true, Ordering::SeqCst) {
+                return Poll::Pending;
+            }
+            if state.ready.load(Ordering::SeqCst) {
+                state.progressed.store(true, Ordering::SeqCst);
+                state.wrote.store(true, Ordering::SeqCst);
+                Poll::Ready(Ok("completed"))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    #[test]
+    fn abort_wins_over_work_that_becomes_ready_after_first_poll() {
+        let cancel = Arc::new(CancelState::default());
+        let signal = AbortSignal {
+            state: cancel.clone(),
+            detach: None,
+        };
+        let work = Arc::new(WorkState::default());
+        let mut future = pin!(with_signal(
+            Some(signal),
+            StepWork {
+                state: work.clone()
+            }
+        ));
+        let wake = Arc::new(TrackingWake::default());
+        let waker = Waker::from(wake.clone());
+        let mut cx = Context::from_waker(&waker);
+
+        assert!(future.as_mut().poll(&mut cx).is_pending());
+        assert!(work.started.load(Ordering::SeqCst));
+        assert!(!work.progressed.load(Ordering::SeqCst));
+
+        cancel.abort();
+        assert_eq!(
+            wake.0.load(Ordering::SeqCst),
+            1,
+            "abort must wake the waker registered by the first poll"
+        );
+        work.ready.store(true, Ordering::SeqCst);
+
+        let result = future.as_mut().poll(&mut cx);
+        match result {
+            Poll::Ready(Err(err)) => assert_eq!(err.code(), Some("ABORT_ERR")),
+            other => panic!("expected ABORT_ERR, got {other:?}"),
+        }
+        assert!(
+            !work.progressed.load(Ordering::SeqCst),
+            "work must not advance after abort"
+        );
+        assert!(!work.wrote.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn pre_aborted_signal_does_not_poll_work() {
+        let cancel = Arc::new(CancelState::default());
+        cancel.abort();
+        let signal = AbortSignal {
+            state: cancel,
+            detach: None,
+        };
+        let work = Arc::new(WorkState::default());
+        work.ready.store(true, Ordering::SeqCst);
+        let mut future = pin!(with_signal(
+            Some(signal),
+            StepWork {
+                state: work.clone()
+            }
+        ));
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(Err(err)) => assert_eq!(err.code(), Some("ABORT_ERR")),
+            other => panic!("expected ABORT_ERR, got {other:?}"),
+        }
+        assert!(!work.started.load(Ordering::SeqCst));
+        assert!(!work.progressed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn ready_work_completes_without_abort() {
+        let signal = AbortSignal {
+            state: Arc::new(CancelState::default()),
+            detach: None,
+        };
+        let work = Arc::new(WorkState::default());
+        work.started.store(true, Ordering::SeqCst);
+        work.ready.store(true, Ordering::SeqCst);
+        let mut future = pin!(with_signal(
+            Some(signal),
+            StepWork {
+                state: work.clone()
+            }
+        ));
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(Ok("completed")) => {}
+            other => panic!("expected completion, got {other:?}"),
+        }
+        assert!(work.started.load(Ordering::SeqCst));
+        assert!(work.progressed.load(Ordering::SeqCst));
+        assert!(work.wrote.load(Ordering::SeqCst));
+    }
 }

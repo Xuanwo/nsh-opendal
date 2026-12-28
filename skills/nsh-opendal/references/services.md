@@ -33,8 +33,10 @@ Presign response overrides are forwarded to OpenDAL's `presign_read_with`, and e
 | `s3`, `r2` | yes | yes | yes |
 | `gcs` | yes | yes | yes |
 | `oss` | no | yes | yes |
-| `azblob` | no | yes | no |
+| `azblob` | no | yes¹ | no |
 | `http` (unauthenticated) | no | no | no |
+
+¹ Azblob user-delegation credentials reject `overrideContentDisposition` with `ENOTSUP` in OpenDAL 0.60 because delegation signing accepts no query options.
 
 Conditional options exposed by this binding in the same OpenDAL 0.60 release vary by service:
 
@@ -48,6 +50,12 @@ Conditional options exposed by this binding in the same OpenDAL 0.60 release var
 | `azblob` | `ifMatch` | `ifNotExists`, `ifMatch`, `ifNoneMatch` | `ifMatch`, `ifNoneMatch` |
 
 Recursive delete (`delete(path, { recursive: true })`) is native on `memory`, `fs`, `webdav`, and `gdrive`; the crate's standard OpenDAL simulation layer also derives it from native recursive list plus delete on `s3`, `r2`, `gcs`, `oss`, and `azblob`. Other schemes may expose a different subset; treat `ENOTSUP` from a requested option as the backend capability answer, and use `deleteMany(paths)` for batch deletion where the backend supports it.
+
+Use a trailing `/` for recursive directory prefixes. Without it, prefix-based services such as `memory` also match sibling prefixes (`"a"` matches `"ab/"`). Delete conditions are evaluated per matched entry, so recursive deletion can partially apply before a later failure. `deleteMany(paths)` accepts no per-item conditions or options and is not atomic: an error can leave earlier paths deleted or part of a backend batch applied, with no rollback.
+
+Because `auto-simulate` is enabled, backends without native directory stat (`!hints.dir_stat`) synthesize unconditional `stat("dir/")` via a one-entry listing, and `exists("dir/")` follows that result. A non-empty prefix can therefore report as a directory and incur an extra listing request; conditional/versioned stat is not simulated and is rejected with `ENOTSUP` when the backend lacks that capability.
+
+Cancellation via `copy`/`stat` `AbortSignal` is cooperative: dropping the pending future cannot stop already-started blocking `fs` copy work (which may finish writing the destination) or an accepted remote request/multipart copy/upload (which may complete or leave remote multipart state without abort/rollback). `StorageWriter` multipart uploads use `abort()`, and `stat` only stops waiting.
 
 ## Common service configs
 

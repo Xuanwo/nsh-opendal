@@ -145,7 +145,9 @@ try {
 
 ### Delete objects and prefixes
 
-Use `deleteMany(paths)` to remove several keys through OpenDAL's `delete_iter` (which uses backend batch deletion where supported). `delete(path, options)` forwards `recursive`, `version`, and `ifMatch` to OpenDAL's `delete_with`; options the backend does not support reject with `ENOTSUP`. The older `removeAll(path)` method is removed; use `delete(path, { recursive: true })` for recursive deletion.
+Use `deleteMany(paths)` to remove several keys through OpenDAL's `delete_iter` (which uses backend batch deletion where supported). Paths carry no per-item options or conditions, and deletion is not atomic: an error can leave earlier paths deleted (or part of a backend batch applied) with no rollback. `delete(path, options)` forwards `recursive`, `version`, and `ifMatch` to OpenDAL's `delete_with`; options the backend does not support reject with `ENOTSUP`. The older `removeAll(path)` method is removed; use `delete(path, { recursive: true })` for recursive deletion.
+
+Use a trailing `/` when deleting a directory prefix. Without it, prefix-based services such as `memory` also match sibling prefixes (`delete("a", { recursive: true })` also removes `ab/...`). Delete conditions are evaluated per matched entry, and recursive deletion is not transactional: a later failure can leave earlier entries deleted.
 
 ```tsx
 await store.deleteMany(["tmp/a.txt", "tmp/b.txt"]);
@@ -177,7 +179,9 @@ try {
 }
 ```
 
-Aborting rejects with `code: "ABORT_ERR"` and `name: "AbortError"` and drops the pending Rust future. A pre-aborted signal rejects before starting work; listeners are detached after normal completion, error, or abort; and one signal can be shared by concurrent operations. Cancellation is cooperative and does not roll back a copy or other request already accepted by the remote service. A malformed signal (for example a broken `removeEventListener`/`bind`) rejects before subscribing or starting work.
+Aborting rejects with `code: "ABORT_ERR"` and `name: "AbortError"` and drops the pending Rust future. Cancellation is checked before work on every poll, so work blocked when the abort arrives does not advance afterward. A pre-aborted signal rejects before starting work; listeners are detached after normal completion, error, or abort (including when a custom `addEventListener` registers the listener and then throws); and one signal can be shared by concurrent operations. A malformed signal (for example a broken `removeEventListener`/`bind`) rejects before subscribing or starting work.
+
+Cancellation is cooperative and limited by work already started. A blocking `fs` copy may finish creating or writing the destination after `ABORT_ERR`; a remote request, multipart copy, or multipart upload already accepted by a service may continue or leave remote multipart state, because dropping the future does not issue an abort or roll back. `openWriter` multipart uploads use `StorageWriter.abort()`, not `AbortSignal`, and `stat` only stops waiting.
 
 `CopyOptions`, `StatOptions`, and `signal` require `nsh-opendal` 0.0.3+ or a source checkout; published 0.0.2 has only plain `copy(from, to)` and `stat(path)`.
 
@@ -206,7 +210,7 @@ const { url } = await store.presignRead("reports/q4.pdf", 300, {
 });
 ```
 
-OpenDAL forwards overrides to the signing backend, and support varies by service: S3, R2, and GCS support all three; OSS applies content disposition and cache control; Azblob applies content disposition only; HTTP ignores them. `PresignReadOptions` requires `nsh-opendal` 0.0.3+ or a source checkout; published 0.0.2 accepts only `presignRead(path, expiresSecs)`.
+OpenDAL forwards overrides to the signing backend, and support varies by service: S3, R2, and GCS support all three; OSS applies content disposition and cache control; Azblob applies content disposition only; HTTP ignores them. Azblob user-delegation credentials reject `overrideContentDisposition` with `ENOTSUP` in OpenDAL 0.60 because delegation signing accepts no query options. `PresignReadOptions` requires `nsh-opendal` 0.0.3+ or a source checkout; published 0.0.2 accepts only `presignRead(path, expiresSecs)`.
 
 ### Keep credentials and layers in Rust (`OpenDAL.named`)
 
@@ -344,6 +348,7 @@ This repository ships an agent skill in [`skills/nsh-opendal/`](skills/nsh-opend
 - **Platforms and Web target.** Native desktop (macOS, Windows, Linux) and mobile (iOS, Android) targets are supported. HTTP-backed services use native `reqwest` + Tokio; if your app also packages for `--target web`, scope `nsh-opendal` to native `"targets"` in `nsh.json` with a web alias shim.
 - **Range reads.** An explicit `length` in `read` / `readText` / `openReader` returns up to `length` bytes and stops cleanly at EOF rather than failing on shorter objects; `length: 0` returns empty bytes.
 - **Streaming lifecycle.** `StorageReader.next()` and `StorageLister.next()` reject overlapping calls immediately with a `TypeError`. `StorageLister.close()` waits for any pending `next()` to finish and does not cancel an in-flight request; `next()` resolves `null` at EOF or after `close()`. On `StorageWriter`, a failed or cancelled `close()` keeps the writer available for `abort()` while blocking further writes and closes until `abort()` succeeds; dropping an unclosed writer starts a best-effort background `abort()` when opened on a Tokio runtime.
+- **Simulated capabilities (`auto-simulate`).** The crate enables OpenDAL's standard simulation layer. Recursive delete is derived from native list + delete on services supporting both. On services without native directory stat, an unconditional `stat("dir/")` (path ending in `/`) and `exists("dir/")` are derived via a one-entry listing, so they may issue an extra listing request and report a non-empty prefix as a directory; conditional/versioned stat is not simulated and follows service capability. Use a trailing `/` for directory paths.
 - **Feature compatibility with NSH JS crypto.** `s3`, `r2`, and `oss` enable only `reqsign`'s default HMAC signer so they resolve cleanly alongside `nsh-engine`'s default `js` feature. `gcs`, `gdrive`, and `azblob` enable `opendal/reqsign-rustcrypto`, which currently requires `rsa 0.10.0` (conflicting with `nsh-js`'s `crypto` feature on `rsa 0.10.0-rc.19`).
 
 ## Migrating from 0.0.2

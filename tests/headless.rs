@@ -20,7 +20,7 @@ mod gate {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, LazyLock, Mutex};
 
-    use nsh_core::element::{JsError, class, module};
+    use nsh_core::element::{JsError, Later, class, module};
     use opendal::raw::*;
     use opendal::{Capability, Hints, Metadata, OperationContext, Result};
 
@@ -28,23 +28,32 @@ mod gate {
         started: AtomicUsize,
         finished: AtomicUsize,
         dropped: AtomicUsize,
+        progressed: AtomicUsize,
         blocked: AtomicBool,
+        release: tokio::sync::watch::Sender<bool>,
+        started_tx: tokio::sync::watch::Sender<usize>,
     }
 
     impl Default for GateState {
         fn default() -> Self {
+            let (release, _) = tokio::sync::watch::channel(false);
+            let (started_tx, _) = tokio::sync::watch::channel(0);
             Self {
                 started: AtomicUsize::new(0),
                 finished: AtomicUsize::new(0),
                 dropped: AtomicUsize::new(0),
+                progressed: AtomicUsize::new(0),
                 blocked: AtomicBool::new(false),
+                release,
+                started_tx,
             }
         }
     }
 
     impl GateState {
         fn begin(self: &Arc<Self>) -> OpGuard {
-            self.started.fetch_add(1, Ordering::SeqCst);
+            let started = self.started.fetch_add(1, Ordering::SeqCst) + 1;
+            self.started_tx.send_replace(started);
             OpGuard {
                 state: self.clone(),
                 finished: false,
@@ -52,9 +61,19 @@ mod gate {
         }
 
         async fn wait_if_blocked(&self) {
-            if self.blocked.load(Ordering::Acquire) {
-                std::future::pending::<()>().await;
+            if !self.blocked.load(Ordering::Acquire) {
+                return;
             }
+            let mut release = self.release.subscribe();
+            while !*release.borrow() {
+                if release.changed().await.is_err() {
+                    return;
+                }
+            }
+        }
+
+        fn progress(&self) {
+            self.progressed.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -150,6 +169,7 @@ mod gate {
         async fn stat(&self, ctx: &OperationContext, path: &str, args: OpStat) -> Result<RpStat> {
             let mut guard = self.state.begin();
             self.state.wait_if_blocked().await;
+            self.state.progress();
             let result = self.inner.stat_dyn(ctx, path, args).await;
             guard.complete();
             result
@@ -233,6 +253,7 @@ mod gate {
     impl oio::Copy for GateCopier {
         async fn next(&mut self) -> Result<Option<usize>> {
             self.state.wait_if_blocked().await;
+            self.state.progress();
             let result = self.inner.next_dyn().await;
             if result.is_err() {
                 self.guard.complete();
@@ -242,6 +263,7 @@ mod gate {
 
         async fn close(&mut self) -> Result<Metadata> {
             self.state.wait_if_blocked().await;
+            self.state.progress();
             let result = self.inner.close_dyn().await;
             self.guard.complete();
             result
@@ -291,14 +313,41 @@ mod gate {
             self.state.dropped.load(Ordering::SeqCst) as u64
         }
 
+        /// Number of stat/copy work futures that advanced to backend I/O.
+        pub fn progressed(&self) -> u64 {
+            self.state.progressed.load(Ordering::SeqCst) as u64
+        }
+
         /// Blocks subsequent stat/copy work until [`Self::unblock`] is called.
         pub fn block(&self) {
             self.state.blocked.store(true, Ordering::Release);
+            self.state.release.send_replace(false);
         }
 
         /// Allows stat/copy work to proceed again.
         pub fn unblock(&self) {
             self.state.blocked.store(false, Ordering::Release);
+            self.state.release.send_replace(true);
+        }
+
+        /// Resolves once at least `count` stat/copy work futures have started.
+        pub fn wait_started(&self, count: u64) -> Result<Later<()>, JsError> {
+            let state = self.state.clone();
+            let count = count as usize;
+            Ok(Later::new(async move {
+                loop {
+                    if state.started.load(Ordering::SeqCst) >= count {
+                        return Ok(());
+                    }
+                    let mut started = state.started_tx.subscribe();
+                    if state.started.load(Ordering::SeqCst) >= count {
+                        return Ok(());
+                    }
+                    if started.changed().await.is_err() {
+                        return Err(JsError::Error("gate stopped".into()));
+                    }
+                }
+            }))
         }
     }
 
@@ -581,6 +630,51 @@ fn js_open_r2_accepts_valid_configuration() {
     app.wait_for("text:ok").unwrap();
 }
 
+#[cfg(all(feature = "memory", feature = "azblob"))]
+#[test]
+fn js_azblob_user_delegation_rejects_disposition_override() {
+    let mut app = start_js(
+        r#"
+        import { mount, signal, Text, View } from "nsh";
+        import { OpenDAL } from "nsh-opendal";
+
+        const status = signal("running");
+
+        (async () => {
+          try {
+            const store = OpenDAL.open("azblob", {
+              container: "test-container",
+              endpoint: "https://exampleaccount.blob.core.windows.net/",
+              account_name: "exampleaccount",
+              tenant_id: "test-tenant",
+              client_id: "test-client",
+              client_secret: "test-secret",
+            });
+            let code = null;
+            try {
+              await store.presignRead("file.pdf", 60, {
+                overrideContentDisposition: 'attachment; filename="file.pdf"',
+              });
+            } catch (err) {
+              code = err.code;
+            }
+            if (code !== "ENOTSUP") {
+              throw new Error("expected ENOTSUP for user delegation override, got " + code);
+            }
+            store.dispose();
+            status.set("ok");
+          } catch (err) {
+            status.set("err:" + (err.code ?? "") + ":" + err.message);
+          }
+        })();
+
+        mount(() => View({ children: Text({ children: () => status() }) }));
+        "#,
+    );
+
+    app.wait_for("text:ok").unwrap();
+}
+
 #[cfg(feature = "memory")]
 #[test]
 fn named_operators_are_isolated_per_engine() {
@@ -818,6 +912,26 @@ fn js_delete_options_batch_and_backend_capability_checks() {
             check("plain stat file", st.isFile, true);
             check("plain stat length", st.contentLength, 1);
 
+            // A trailing slash scopes recursive deletion; without it, prefix
+            // deletion on memory also removes sibling paths with the same prefix.
+            await store.writeText("hazard/one.txt", "one");
+            await store.writeText("hazard-other/two.txt", "two");
+            await store.delete("hazard/", { recursive: true });
+            check("hazard slash removed", await store.exists("hazard/one.txt"), false);
+            check("hazard slash keeps sibling", await store.exists("hazard-other/two.txt"), true);
+            await store.writeText("hazard/one.txt", "one");
+            await store.delete("hazard", { recursive: true });
+            check("hazard no slash removed", await store.exists("hazard/one.txt"), false);
+            check("hazard no slash over-deletes sibling", await store.exists("hazard-other/two.txt"), false);
+
+            // auto-simulate derives directory stat/exists via listing on memory.
+            await store.writeText("dirsim/child.txt", "child");
+            const dirStat = await store.stat("dirsim/");
+            check("simulated dir mode", dirStat.isDir, true);
+            check("simulated dir is file", dirStat.isFile, false);
+            check("simulated dir exists", await store.exists("dirsim/"), true);
+            check("missing dir exists", await store.exists("missing-dir/"), false);
+
             store.dispose();
             status.set("ok");
           } catch (err) {
@@ -971,13 +1085,6 @@ fn js_copy_and_stat_abort_signal_lifecycle() {
           };
           return counts;
         };
-        const waitStarted = async (gate, n) => {
-          for (let i = 0; i < 100 && gate.started() < n; i++) await tick();
-          if (gate.started() < n) {
-            throw new Error("work did not start: " + gate.started() + " < " + n);
-          }
-        };
-
         (async () => {
           try {
             const store = OpenDAL.named("gated");
@@ -1048,7 +1155,7 @@ fn js_copy_and_stat_abort_signal_lifecycle() {
               const droppedBefore = gate.dropped();
               const finishedBefore = gate.finished();
               const p = store.stat("source.txt", { signal: c.signal });
-              await waitStarted(gate, before + 1);
+              await gate.waitStarted(before + 1);
               c.abort();
               let code = null;
               let name = null;
@@ -1081,7 +1188,7 @@ fn js_copy_and_stat_abort_signal_lifecycle() {
               const droppedBefore = gate.dropped();
               const finishedBefore = gate.finished();
               const p = store.copy("source.txt", "aborted-copy.txt", { signal: c.signal });
-              await waitStarted(gate, before + 1);
+              await gate.waitStarted(before + 1);
               c.abort();
               check("inflight copy code", await codeOf(p), "ABORT_ERR");
               await tick();
@@ -1091,6 +1198,29 @@ fn js_copy_and_stat_abort_signal_lifecycle() {
               check("inflight copy finished", gate.finished(), finishedBefore);
               gate.unblock();
               check("inflight copy not created", await store.exists("aborted-copy.txt"), false);
+            }
+
+            // Abort wins when blocked work is released in the same turn before repoll.
+            {
+              const c = new AbortController();
+              const counts = watch(c);
+              gate.block();
+              const before = gate.started();
+              const droppedBefore = gate.dropped();
+              const finishedBefore = gate.finished();
+              const progressedBefore = gate.progressed();
+              const p = store.copy("source.txt", "race-copy.txt", { signal: c.signal });
+              await gate.waitStarted(before + 1);
+              c.abort();
+              gate.unblock();
+              check("race copy code", await codeOf(p), "ABORT_ERR");
+              await tick();
+              check("race copy add", counts.add, 1);
+              check("race copy remove", counts.remove, 1);
+              check("race copy dropped", gate.dropped(), droppedBefore + 1);
+              check("race copy finished", gate.finished(), finishedBefore);
+              check("race copy progressed", gate.progressed(), progressedBefore);
+              check("race copy not created", await store.exists("race-copy.txt"), false);
             }
 
             // A shared signal aborts and detaches two concurrent operations.
@@ -1103,7 +1233,7 @@ fn js_copy_and_stat_abort_signal_lifecycle() {
               const finishedBefore = gate.finished();
               const p1 = store.stat("source.txt", { signal: c.signal });
               const p2 = store.copy("source.txt", "shared-abort.txt", { signal: c.signal });
-              await waitStarted(gate, before + 2);
+              await gate.waitStarted(before + 2);
               c.abort();
               const [c1, c2] = await Promise.all([codeOf(p1), codeOf(p2)]);
               await tick();
@@ -1164,6 +1294,37 @@ fn js_copy_and_stat_abort_signal_lifecycle() {
                   check(failure.label + "/" + kind + " no copy", await store.exists("setup-fail.txt"), false);
                 }
               }
+            }
+
+            // A throwing addEventListener that registered still detaches via the prepared callback.
+            {
+              const c = new AbortController();
+              const counts = watch(c);
+              const nativeAdd = c.signal.addEventListener;
+              c.signal.addEventListener = function(type, fn, opts) {
+                nativeAdd.call(this, type, fn, opts);
+                throw new Error("add boom");
+              };
+              const startedBefore = gate.started();
+              const droppedBefore = gate.dropped();
+              let text = "";
+              try {
+                await store.stat("source.txt", { signal: c.signal });
+                text = "resolved";
+              } catch (err) {
+                text = (err.name ?? "err") + ":" + (err.message ?? String(err));
+              }
+              await tick();
+              if (text === "resolved" || !text.includes("add boom")) {
+                throw new Error("add throw unexpected error: " + text);
+              }
+              check("add throw add", counts.add, 1);
+              check("add throw remove", counts.remove, 1);
+              check("add throw started", gate.started(), startedBefore);
+              check("add throw dropped", gate.dropped(), droppedBefore);
+              c.abort();
+              await tick();
+              check("add throw after abort started", gate.started(), startedBefore);
             }
 
             store.dispose();
@@ -1244,6 +1405,26 @@ fn js_open_fs_roundtrip() {
             if (await store.exists("conditional.txt")) {{
               throw new Error("conditional copy should not create destination");
             }}
+
+            await store.writeText("partial.txt", "p");
+            await store.createDir("nonempty/");
+            await store.writeText("nonempty/child.txt", "child");
+            let manyCode = null;
+            try {{
+              await store.deleteMany(["partial.txt", "nonempty/"]);
+            }} catch (err) {{
+              manyCode = err.code;
+            }}
+            if (manyCode !== "EIO") {{
+              throw new Error("expected EIO for partial deleteMany, got " + manyCode);
+            }}
+            if (await store.exists("partial.txt")) {{
+              throw new Error("deleteMany should delete earlier path before failure");
+            }}
+            if (!(await store.exists("nonempty/child.txt"))) {{
+              throw new Error("deleteMany failed path must remain");
+            }}
+            await store.delete("nonempty/", {{ recursive: true }});
 
             await store.delete("hello.txt");
             await store.delete("copy.txt");

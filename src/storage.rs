@@ -102,18 +102,24 @@ pub struct ListOptions {
 }
 
 /// Options for `Storage.delete`.
+///
+/// Deletion is not transactional: conditions apply to each targeted entry and
+/// a later failure can leave earlier deletions applied.
 #[derive(Debug, Clone, Default, PartialEq, JsObject)]
 #[prop(exact)]
 pub struct DeleteOptions {
     /// Delete `path` and all entries under it via OpenDAL `delete_with`.
-    /// Requires backend support (`ENOTSUP` otherwise); a trailing `/` scopes
-    /// directory deletion consistently across services.
+    /// Requires backend support (`ENOTSUP` otherwise). Use a trailing `/` when
+    /// targeting a directory: without it, prefix-based services such as
+    /// `memory` also match sibling prefixes (`"a"` also matches `"ab/"`).
     pub recursive: Option<bool>,
     /// Delete this stored version instead of the current object. Requires a
     /// backend that supports versioned deletes.
     pub version: Option<String>,
     /// Delete only when the current ETag matches. Requires a backend that
-    /// supports conditional deletes.
+    /// supports conditional deletes. With recursive deletion this condition
+    /// is checked per matched entry, so a later mismatch can leave earlier
+    /// deletions applied.
     pub if_match: Option<String>,
 }
 
@@ -121,7 +127,9 @@ pub struct DeleteOptions {
 ///
 /// Response override support varies by backend; overrides are forwarded to
 /// OpenDAL's `presign_read_with` and only the parameters the signing backend
-/// implements take effect.
+/// implements take effect. Azblob user-delegation presigning rejects a
+/// content-disposition override with `ENOTSUP` in OpenDAL 0.60 because
+/// delegation signing accepts no query options.
 #[derive(Debug, Clone, Default, PartialEq, JsObject)]
 #[prop(exact)]
 pub struct PresignReadOptions {
@@ -144,8 +152,9 @@ pub struct CopyOptions {
     /// Copy only when the destination ETag does not match.
     pub if_none_match: Option<String>,
     /// Optional JS `AbortSignal` to stop waiting cooperatively. Aborting drops
-    /// pending async work but does not roll back a copy already accepted by
-    /// the remote service.
+    /// pending async work but does not cancel a copy already accepted by the
+    /// service, including blocking `fs` copies and remote multipart
+    /// copies/uploads, which may still finish or leave remote state.
     pub(crate) signal: Option<AbortSignal>,
 }
 
@@ -160,7 +169,8 @@ pub struct StatOptions {
     /// Stat only when the current ETag does not match.
     pub if_none_match: Option<String>,
     /// Optional JS `AbortSignal` to stop waiting cooperatively. Aborting drops
-    /// pending async work without rolling back any remote state.
+    /// pending async work without rolling back any remote state; already
+    /// started blocking `fs` metadata work may continue.
     pub(crate) signal: Option<AbortSignal>,
 }
 
@@ -356,6 +366,9 @@ impl Storage {
     /// Returns metadata for `path`. Optional `version`, `ifMatch`, and
     /// `ifNoneMatch` conditions reject with `ENOTSUP` when the backend lacks
     /// that capability; an optional `signal` stops waiting cooperatively.
+    /// With OpenDAL `auto-simulate`, unconditional directory `stat` (path
+    /// ending `/`) may resolve via listing on backends without native
+    /// directory stat, and `exists` follows that result.
     pub fn stat(&self, path: String, options: Option<StatOptions>) -> Result<Later<Stat>, JsError> {
         let StatOptions {
             version,
@@ -419,7 +432,8 @@ impl Storage {
 
     /// Deletes an object or directory at `path`, optionally recursively or
     /// with version and ETag conditions. Unsupported options reject with
-    /// `ENOTSUP`.
+    /// `ENOTSUP`. Use a trailing `/` for directory prefixes; deletion is not
+    /// transactional and can partially apply before a failure.
     pub fn delete(
         &self,
         path: String,
@@ -448,7 +462,10 @@ impl Storage {
     }
 
     /// Deletes multiple paths using OpenDAL `delete_iter` / `Deleter`, which
-    /// uses backend batch deletion where supported.
+    /// uses backend batch deletion where supported. Paths carry no per-item
+    /// options or conditions, and deletion is not atomic: an error can leave
+    /// earlier paths deleted, or a backend batch partially applied, with no
+    /// rollback.
     pub fn delete_many(&self, paths: Vec<String>) -> Result<Later<()>, JsError> {
         let op = self.op.clone();
         Ok(Later::new(async move {
@@ -476,8 +493,9 @@ impl Storage {
 
     /// Copies an object from `from` to `to`. Optional destination conditions
     /// reject with `ENOTSUP` when the backend lacks that capability; an
-    /// optional `signal` stops waiting cooperatively without rolling back a
-    /// remote copy already accepted by the service.
+    /// optional `signal` stops waiting cooperatively. Already-started blocking
+    /// `fs` copies and remote multipart copies/uploads may continue or leave
+    /// remote state after abort.
     pub fn copy(
         &self,
         from: String,
@@ -527,9 +545,10 @@ impl Storage {
     /// Generates a presigned HTTP request for reading `path`, valid for
     /// `expiresSecs` seconds, optionally overriding response headers through
     /// `presign_read_with`. Response override support varies by signing
-    /// backend. Rejects with `ENOTSUP` on backends without presign support
-    /// (check `capabilities().presignRead`, or fall back to `read()` with a
-    /// Blob URL).
+    /// backend; Azblob user-delegation presigning rejects content-disposition
+    /// overrides with `ENOTSUP`. Rejects with `ENOTSUP` on backends without
+    /// presign support (check `capabilities().presignRead`, or fall back to
+    /// `read()` with a Blob URL).
     pub fn presign_read(
         &self,
         path: String,

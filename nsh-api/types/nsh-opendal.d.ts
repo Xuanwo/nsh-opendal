@@ -8,17 +8,17 @@ export interface CopyOptions {
   ifMatch?: string | null;
   /** Copy only when the destination ETag does not match. */
   ifNoneMatch?: string | null;
-  /** Optional JS `AbortSignal` to stop waiting cooperatively. Aborting drops pending async work but does not roll back a copy already accepted by the remote service. */
+  /** Optional JS `AbortSignal` to stop waiting cooperatively. Aborting drops pending async work but does not cancel a copy already accepted by the service, including blocking `fs` copies and remote multipart copies/uploads, which may still finish or leave remote state. */
   signal?: AbortSignal | null;
 }
 
-/** Options for `Storage.delete`. */
+/** Options for `Storage.delete`. Deletion is not transactional: conditions apply to each targeted entry and a later failure can leave earlier deletions applied. */
 export interface DeleteOptions {
-  /** Delete `path` and all entries under it via OpenDAL `delete_with`. Requires backend support (`ENOTSUP` otherwise); a trailing `/` scopes directory deletion consistently across services. */
+  /** Delete `path` and all entries under it via OpenDAL `delete_with`. Requires backend support (`ENOTSUP` otherwise). Use a trailing `/` when targeting a directory: without it, prefix-based services such as `memory` also match sibling prefixes (`"a"` also matches `"ab/"`). */
   recursive?: boolean | null;
   /** Delete this stored version instead of the current object. Requires a backend that supports versioned deletes. */
   version?: string | null;
-  /** Delete only when the current ETag matches. Requires a backend that supports conditional deletes. */
+  /** Delete only when the current ETag matches. Requires a backend that supports conditional deletes. With recursive deletion this condition is checked per matched entry, so a later mismatch can leave earlier deletions applied. */
   ifMatch?: string | null;
 }
 
@@ -48,7 +48,7 @@ export interface ListOptions {
   startAfter?: string | null;
 }
 
-/** Options for `Storage.presignRead`. Response override support varies by backend; overrides are forwarded to OpenDAL's `presign_read_with` and only the parameters the signing backend implements take effect. */
+/** Options for `Storage.presignRead`. Response override support varies by backend; overrides are forwarded to OpenDAL's `presign_read_with` and only the parameters the signing backend implements take effect. Azblob user-delegation presigning rejects a content-disposition override with `ENOTSUP` in OpenDAL 0.60 because delegation signing accepts no query options. */
 export interface PresignReadOptions {
   /** Override the response `Content-Type` query parameter. */
   overrideContentType?: string | null;
@@ -110,7 +110,7 @@ export interface StatOptions {
   ifMatch?: string | null;
   /** Stat only when the current ETag does not match. */
   ifNoneMatch?: string | null;
-  /** Optional JS `AbortSignal` to stop waiting cooperatively. Aborting drops pending async work without rolling back any remote state. */
+  /** Optional JS `AbortSignal` to stop waiting cooperatively. Aborting drops pending async work without rolling back any remote state; already started blocking `fs` metadata work may continue. */
   signal?: AbortSignal | null;
 }
 
@@ -185,23 +185,23 @@ export declare class Storage {
   write(path: string, data: Uint8Array, options?: WriteOptions | null): Promise<void>;
   /** Writes UTF-8 text to `path`, creating or replacing the object. */
   writeText(path: string, text: string, options?: WriteOptions | null): Promise<void>;
-  /** Returns metadata for `path`. Optional `version`, `ifMatch`, and `ifNoneMatch` conditions reject with `ENOTSUP` when the backend lacks that capability; an optional `signal` stops waiting cooperatively. */
+  /** Returns metadata for `path`. Optional `version`, `ifMatch`, and `ifNoneMatch` conditions reject with `ENOTSUP` when the backend lacks that capability; an optional `signal` stops waiting cooperatively. With OpenDAL `auto-simulate`, unconditional directory `stat` (path ending `/`) may resolve via listing on backends without native directory stat, and `exists` follows that result. */
   stat(path: string, options?: StatOptions | null): Promise<Stat>;
   /** Returns whether `path` exists. */
   exists(path: string): Promise<boolean>;
   /** Lists entries under `path`. Pass `{ recursive: true }` for all descendants; `startAfter` is forwarded where supported by the backend with no universal ordering guarantee. */
   list(path: string, options?: ListOptions | null): Promise<(Entry)[]>;
-  /** Deletes an object or directory at `path`, optionally recursively or with version and ETag conditions. Unsupported options reject with `ENOTSUP`. */
+  /** Deletes an object or directory at `path`, optionally recursively or with version and ETag conditions. Unsupported options reject with `ENOTSUP`. Use a trailing `/` for directory prefixes; deletion is not transactional and can partially apply before a failure. */
   delete(path: string, options?: DeleteOptions | null): Promise<void>;
-  /** Deletes multiple paths using OpenDAL `delete_iter` / `Deleter`, which uses backend batch deletion where supported. */
+  /** Deletes multiple paths using OpenDAL `delete_iter` / `Deleter`, which uses backend batch deletion where supported. Paths carry no per-item options or conditions, and deletion is not atomic: an error can leave earlier paths deleted, or a backend batch partially applied, with no rollback. */
   deleteMany(paths: (string)[]): Promise<void>;
   /** Creates a directory marker at `path` (a trailing `/` is appended if missing). */
   createDir(path: string): Promise<void>;
-  /** Copies an object from `from` to `to`. Optional destination conditions reject with `ENOTSUP` when the backend lacks that capability; an optional `signal` stops waiting cooperatively without rolling back a remote copy already accepted by the service. */
+  /** Copies an object from `from` to `to`. Optional destination conditions reject with `ENOTSUP` when the backend lacks that capability; an optional `signal` stops waiting cooperatively. Already-started blocking `fs` copies and remote multipart copies/uploads may continue or leave remote state after abort. */
   copy(from: string, to: string, options?: CopyOptions | null): Promise<void>;
   /** Renames (moves) an object from `from` to `to`. */
   rename(from: string, to: string): Promise<void>;
-  /** Generates a presigned HTTP request for reading `path`, valid for `expiresSecs` seconds, optionally overriding response headers through `presign_read_with`. Response override support varies by signing backend. Rejects with `ENOTSUP` on backends without presign support (check `capabilities().presignRead`, or fall back to `read()` with a Blob URL). */
+  /** Generates a presigned HTTP request for reading `path`, valid for `expiresSecs` seconds, optionally overriding response headers through `presign_read_with`. Response override support varies by signing backend; Azblob user-delegation presigning rejects content-disposition overrides with `ENOTSUP`. Rejects with `ENOTSUP` on backends without presign support (check `capabilities().presignRead`, or fall back to `read()` with a Blob URL). */
   presignRead(path: string, expiresSecs: number, options?: PresignReadOptions | null): Promise<PresignedRequest>;
   /** Generates a presigned HTTP request for writing `path`, valid for `expiresSecs` seconds. Rejects with `ENOTSUP` on backends without presign support (check `capabilities().presignWrite`). */
   presignWrite(path: string, expiresSecs: number): Promise<PresignedRequest>;

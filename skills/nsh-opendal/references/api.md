@@ -27,15 +27,15 @@ Matches `nsh-api/types/nsh-opendal.d.ts` and crate-root Rust exports.
 | `readText(path, options?)` | `Promise<string>` | UTF-8 text; invalid UTF-8 rejects with `EILSEQ`. |
 | `write(path, data, options?)` | `Promise<void>` | Creates or replaces object. |
 | `writeText(path, text, options?)` | `Promise<void>` | UTF-8 write helper. |
-| `stat(path, options?)` | `Promise<Stat>` | `mode`, `isFile`, `isDir`, `contentLength`, optional `contentType`, `etag`, `lastModifiedMs`, `version`. `options`: `{ version?, ifMatch?, ifNoneMatch?, signal? }`; unsupported conditions reject with `ENOTSUP`. |
+| `stat(path, options?)` | `Promise<Stat>` | `mode`, `isFile`, `isDir`, `contentLength`, optional `contentType`, `etag`, `lastModifiedMs`, `version`. `options`: `{ version?, ifMatch?, ifNoneMatch?, signal? }`; unsupported conditions reject with `ENOTSUP`. With `auto-simulate`, unconditional directory `stat("dir/")` (and `exists`) may resolve via listing on backends without native directory stat. |
 | `exists(path)` | `Promise<boolean>` | Whether `path` exists. |
 | `list(path, options?)` | `Promise<Entry[]>` | `options`: `{ recursive?, limit?, startAfter? }`. Collects entries across pages before truncating to `limit`; `limit: 0` rejects with `ERR_OUT_OF_RANGE`. |
-| `delete(path, options?)` | `Promise<void>` | Deletes an object or directory. `options`: `{ recursive?, version?, ifMatch? }` via OpenDAL `delete_with`; unsupported options reject with `ENOTSUP`. Use `{ recursive: true }` to remove a prefix and its descendants. |
-| `deleteMany(paths)` | `Promise<void>` | Deletes multiple paths via OpenDAL `delete_iter` / `Deleter` (backend batch deletion where supported). |
+| `delete(path, options?)` | `Promise<void>` | Deletes an object or directory. `options`: `{ recursive?, version?, ifMatch? }` via OpenDAL `delete_with`; unsupported options reject with `ENOTSUP`. Use `{ recursive: true }` with a trailing `/` for directory prefixes (without `/`, `memory` also matches sibling prefixes like `ab/`); conditions apply per matched entry and deletion is not atomic. |
+| `deleteMany(paths)` | `Promise<void>` | Deletes multiple paths via OpenDAL `delete_iter` / `Deleter` (backend batch deletion where supported). No per-item options/conditions; not atomic, so errors can leave earlier paths or part of a batch deleted with no rollback. |
 | `createDir(path)` | `Promise<void>` | Creates directory marker (appends trailing `/` if missing). |
 | `copy(from, to, options?)` | `Promise<void>` | Server-side copy (check `capabilities().copy`). `options`: `{ ifNotExists?, ifMatch?, ifNoneMatch?, signal? }`; unsupported conditions reject with `ENOTSUP`. |
 | `rename(from, to)` | `Promise<void>` | Server-side rename (check `capabilities().rename`). |
-| `presignRead(path, expiresSecs, options?)` | `Promise<PresignedRequest>` | `{ method, url, headers }`; `expiresSecs` must be `> 0`. `options`: `{ overrideContentType?, overrideContentDisposition?, overrideCacheControl? }`; override support is backend-specific. |
+| `presignRead(path, expiresSecs, options?)` | `Promise<PresignedRequest>` | `{ method, url, headers }`; `expiresSecs` must be `> 0`. `options`: `{ overrideContentType?, overrideContentDisposition?, overrideCacheControl? }`; override support is backend-specific, and Azblob user-delegation rejects disposition overrides with `ENOTSUP` in OpenDAL 0.60. |
 | `presignWrite(path, expiresSecs)` | `Promise<PresignedRequest>` | `{ method, url, headers }`; `expiresSecs` must be `> 0`. |
 | `openLister(path, options?)` | `Promise<StorageLister>` | Streaming directory lister; same `ListOptions` as `list()`. `limit: 0` rejects with `ERR_OUT_OF_RANGE`. Prefer this over `list()` for large prefixes or early exit. |
 | `openReader(path, options?)` | `Promise<StorageReader>` | Streaming chunk reader. |
@@ -74,9 +74,13 @@ Matches `nsh-api/types/nsh-opendal.d.ts` and crate-root Rust exports.
 - **`CopyOptions`**: `{ ifNotExists?, ifMatch?, ifNoneMatch?, signal? }`
 - **`StatOptions`**: `{ version?, ifMatch?, ifNoneMatch?, signal? }`
 
+`DeleteOptions` recursive deletion should use a trailing `/` for directory prefixes: without it prefix-based services such as `memory` also match sibling prefixes (`"a"` matches `"ab/"`). Conditions apply to each matched entry, and `delete`/`deleteMany` are not transactional.
+
 ### Cooperative cancellation
 
-`copy` and `stat` accept `signal?: AbortSignal`. Aborting drops the pending Rust future and rejects with `code: "ABORT_ERR"` and `name: "AbortError"`. A pre-aborted signal rejects before starting work; listeners are detached after normal completion, error, or abort; and one signal can cancel multiple concurrent operations. Cancellation is cooperative: it does not roll back a copy or other request already accepted by the remote service. A malformed signal (for example an unusable `removeEventListener`/`bind`) rejects before subscribing or starting work.
+`copy` and `stat` accept `signal?: AbortSignal`. Cancellation is checked before work on every poll. Aborting drops the pending Rust future and rejects with `code: "ABORT_ERR"` and `name: "AbortError"`. A pre-aborted signal rejects before starting work; listeners are detached after normal completion, error, or abort (also when a custom `addEventListener` registers then throws); and one signal can cancel multiple concurrent operations. A malformed signal (for example an unusable `removeEventListener`/`bind`) rejects before subscribing or starting work.
+
+Cancellation is cooperative and bounded by work already started: blocking `fs` copy work may finish creating/writing the destination after `ABORT_ERR`, and a remote request or multipart copy/upload already accepted can complete or leave remote multipart state because dropping the future does not issue an abort or rollback. `openWriter` multipart uploads use `StorageWriter.abort()`; `stat` only stops waiting.
 
 ## Error codes
 
