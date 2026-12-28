@@ -74,10 +74,10 @@ All OpenDAL errors reject with `Error & { code, kind, temporary, syscall, path? 
 
 - `code`: stable Node/NSH-style code from the table below.
 - `kind`: OpenDAL `ErrorKind` name (`"NotFound"`, `"ConditionNotMatch"`, `"RateLimited"`, ...).
-- `temporary`: boolean from `opendal::Error::is_temporary()`; permanent errors such as `ConditionNotMatch` are `false`, while retryable failures (for example `RateLimited`) may be `true`.
+- `temporary`: boolean from `opendal::Error::is_temporary()`. OpenDAL marks an error temporary when a layer that retains state can safely replay the same operation method; it is a retry classification hint, not a guarantee that an arbitrary JS call or broader workflow can be safely retried. Permanent and persistent errors are `false`.
 - `syscall`: failed operation name; `path` is present when the operation has one.
 
-`EAGAIN` is shared by `ConditionNotMatch` and `RateLimited`; branch on `kind` to distinguish an optimistic-concurrency conflict from rate limiting, and use `temporary` to decide whether to retry. `kind` and `temporary` require `nsh-opendal` 0.0.3+ or a source checkout newer than the published 0.0.2 release (0.0.2 only exposes `code`, `syscall`, and `path`). Binding-side errors such as `EILSEQ`, argument `ERR_OUT_OF_RANGE`, a missing `OpenDAL.named` operator, and `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` do not include `kind` or `temporary`.
+`EAGAIN` is shared by `ConditionNotMatch` and `RateLimited`; branch on `kind` to distinguish an optimistic-concurrency conflict from rate limiting, and treat `temporary` only as an OpenDAL retry classification hint. Retry at the application level only when the operation can be safely replayed with fresh state: reader and lister streams end after a backend error (a later `next()` returns `null`), and a failed writer `close()` blocks further writes and closes until `abort()` succeeds. `kind` and `temporary` require a source checkout containing this change; published 0.0.2 and earlier source builds expose only `code`, `syscall`, and `path`. Binding-side errors such as `EILSEQ`, argument `ERR_OUT_OF_RANGE`, a missing `OpenDAL.named` operator, and `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` do not include `kind` or `temporary`.
 
 | Code | Meaning |
 |---|---|

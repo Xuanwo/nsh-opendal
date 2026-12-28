@@ -272,11 +272,11 @@ OpenDAL failures reject with an `Error` carrying Node/NSH-style `code`, `kind`, 
 
 - `code`: stable Node/NSH-style code from the table below.
 - `kind`: the OpenDAL `ErrorKind` name (for example `"NotFound"`, `"ConditionNotMatch"`, or `"RateLimited"`).
-- `temporary`: the boolean returned by `opendal::Error::is_temporary()`; it is `true` only when OpenDAL marks the failed operation safe to retry. Permanent errors such as `ConditionNotMatch` are `false`.
+- `temporary`: the boolean from `opendal::Error::is_temporary()`. OpenDAL marks an error temporary when a layer that retains state can safely replay the same operation method; it does not mean an arbitrary JS call or broader workflow is safe to retry. Permanent and persistent errors are `false`.
 - `syscall`: the operation that failed (`"read"`, `"write"`, `"open"`, ...).
 - `path`: the requested path when the operation has one.
 
-`ConditionNotMatch` and `RateLimited` both keep `code: "EAGAIN"`, so branch on `kind` to distinguish an optimistic-concurrency conflict from rate limiting, and on `temporary` to decide whether retrying may help:
+`ConditionNotMatch` and `RateLimited` both keep `code: "EAGAIN"`, so branch on `kind` to distinguish an optimistic-concurrency conflict from rate limiting, and treat `temporary` only as a hint about OpenDAL's retry classification:
 
 ```tsx
 try {
@@ -285,12 +285,16 @@ try {
   if (err.code === "EAGAIN" && err.kind === "ConditionNotMatch") {
     // Permanent conflict: the object already exists.
   } else if (err.temporary) {
-    // Rate limit or transient backend failure: retry with backoff.
+    // Temporary classification (for example rate limiting or a transient
+    // backend failure). Retry with backoff only if the application can safely
+    // replay this call with fresh state; the flag is not a replay guarantee.
   }
 }
 ```
 
-`kind` and `temporary` require `nsh-opendal` 0.0.3+ or a source checkout newer than the published 0.0.2 release; 0.0.2 only provides `code`, `syscall`, and `path`. Binding-generated errors (such as `EILSEQ`, argument validation `ERR_OUT_OF_RANGE`, a missing `OpenDAL.named` operator, or `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`) also omit `kind` and `temporary`.
+A failed reader or lister stream ends, so later `next()` calls return `null`; a failed `StorageWriter.close()` blocks further writes and closes until `abort()` succeeds. These handles do not transparently resume or replay a failed call.
+
+`kind` and `temporary` are available only in a source checkout containing this change; published 0.0.2 and earlier source builds expose only `code`, `syscall`, and `path`. Binding-generated errors (such as `EILSEQ`, argument validation `ERR_OUT_OF_RANGE`, a missing `OpenDAL.named` operator, or `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`) also omit `kind` and `temporary`.
 
 | Code | Meaning |
 |---|---|
