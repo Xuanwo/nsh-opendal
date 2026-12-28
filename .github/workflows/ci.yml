@@ -47,6 +47,95 @@ jobs:
       # build.
       - run: nsh compat check --features memory
 
+  consumer-e2e:
+    name: Consumer E2E (nsh CLI)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: native-shell/setup-nsh@v1
+        with:
+          # Match the nsh-core 0.11 requirement in Cargo.toml.
+          version: "0.11"
+      - name: Exercise nsh init, nsh add, nsh check, and nsh test
+        env:
+          RUSTFLAGS: ""
+        run: |
+          set -euo pipefail
+          app_dir="$(mktemp -d)"
+          trap 'rm -rf "$app_dir"' EXIT
+
+          nsh init "$app_dir" --name consumer-e2e --template ts
+          cd "$app_dir"
+          nsh add --path "$GITHUB_WORKSPACE" --features memory,s3,r2,oss
+
+          cat > App.tsx <<'TSX'
+          import { mount, Text, View } from "nsh";
+          import { OpenDAL } from "nsh-opendal";
+
+          const services = OpenDAL.availableServices().join(",");
+
+          mount(() => (
+            <View>
+              <Text>{services}</Text>
+            </View>
+          ));
+          TSX
+
+          cat > App.test.tsx <<'TSX'
+          import { expect, open, test } from "nsh/test";
+          import { OpenDAL } from "nsh-opendal";
+
+          test("nsh-opendal consumer E2E (memory, s3, r2, oss)", async () => {
+            const services = OpenDAL.availableServices();
+            expect(services).toContain("memory");
+            expect(services).toContain("s3");
+            expect(services).toContain("r2");
+            expect(services).toContain("oss");
+
+            const app = await open("./App.tsx");
+            expect(app.texts().join(" ")).toContain("memory");
+
+            const mem = OpenDAL.open("memory");
+            await mem.writeText("hello.txt", "from-nsh-cli");
+            expect(await mem.readText("hello.txt")).toBe("from-nsh-cli");
+            mem.dispose();
+
+            const s3 = OpenDAL.open("s3", {
+              bucket: "example-bucket",
+              region: "us-east-1",
+              endpoint: "https://s3.us-east-1.amazonaws.com",
+              access_key_id: "example-ak",
+              secret_access_key: "example-sk",
+            });
+            const s3Signed = await s3.presignRead("hello.txt", 60);
+            expect(s3Signed.url).toContain("example-bucket");
+            s3.dispose();
+
+            const r2 = OpenDAL.open("r2", {
+              bucket: "example-bucket",
+              account_id: "example-account",
+              access_key_id: "example-r2-ak",
+              secret_access_key: "example-r2-sk",
+            });
+            const r2Signed = await r2.presignRead("hello.txt", 60);
+            expect(r2Signed.url).toContain("example-r2-ak");
+            r2.dispose();
+
+            const oss = OpenDAL.open("oss", {
+              bucket: "example-bucket",
+              endpoint: "https://oss-cn-hangzhou.aliyuncs.com",
+              access_key_id: "example-oss-ak",
+              access_key_secret: "example-oss-sk",
+            });
+            const ossSigned = await oss.presignRead("hello.txt", 60);
+            expect(ossSigned.url).toContain("example-bucket");
+            oss.dispose();
+          });
+          TSX
+
+          nsh check
+          nsh test
+
   ios:
     name: Clippy (iOS)
     runs-on: macos-latest
