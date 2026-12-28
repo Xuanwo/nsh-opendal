@@ -16,7 +16,7 @@ export interface Entry {
   contentLength: number;
 }
 
-/** Options for `Storage.list`. */
+/** Options for `Storage.list` and `Storage.openLister`. */
 export interface ListOptions {
   /** List descendants recursively instead of only direct children. */
   recursive?: boolean | null;
@@ -161,10 +161,25 @@ export declare class Storage {
   presignRead(path: string, expiresSecs: number): Promise<PresignedRequest>;
   /** Generates a presigned HTTP request for writing `path`, valid for `expiresSecs` seconds. Rejects with `ENOTSUP` on backends without presign support (check `capabilities().presignWrite`). */
   presignWrite(path: string, expiresSecs: number): Promise<PresignedRequest>;
+  /** Opens a streaming lister for `path` (yields entries incrementally via `next()`). Prefer this over `list()` for large prefixes. */
+  openLister(path: string, options?: ListOptions | null): Promise<StorageLister>;
   /** Opens a streaming reader for `path` (reads chunks sequentially via `next()`). Prefer this over `read()` for large objects. */
   openReader(path: string, options?: ReadOptions | null): Promise<StorageReader>;
   /** Opens a streaming writer for `path`. Call `write()` / `writeText()` followed by `close()` to commit, or `abort()` to cancel. Check `capabilities().writeCanMulti` before streaming multiple chunks. */
   openWriter(path: string, options?: WriteOptions | null): Promise<StorageWriter>;
+  /** Frees the Rust value now (else when the object is collected); the object throws after. */
+  dispose(): void;
+  [Symbol.dispose](): void;
+}
+
+/** A streaming directory lister returned by `Storage.openLister`. */
+export declare class StorageLister {
+  /** Made by the class's members only. */
+  private constructor();
+  /** Reads the next entry, or resolves with `null` at the end of the listing or after `close()`. Overlapping calls reject immediately with a `TypeError`. */
+  next(): Promise<Entry | null>;
+  /** Closes the lister and releases its underlying stream. */
+  close(): Promise<void>;
   /** Frees the Rust value now (else when the object is collected); the object throws after. */
   dispose(): void;
   [Symbol.dispose](): void;
