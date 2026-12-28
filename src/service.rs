@@ -181,5 +181,12 @@ mod tests {
 
         let op = open_from_js("r2", cfg).expect("r2 should open cleanly");
         assert_eq!(op.info().scheme(), "r2");
+        let capability = op.info().capability();
+        assert!(capability.presign_read());
+        assert!(capability.delete_with_recursive());
+        assert!(capability.delete_with_if_match());
+        assert!(capability.copy_with_if_not_exists());
+        assert!(capability.copy_with_if_match());
+        assert!(capability.stat_with_if_match());
     }
 }

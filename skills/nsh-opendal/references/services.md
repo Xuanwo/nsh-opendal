@@ -22,6 +22,33 @@ Only services whose Cargo feature is enabled in `nsh.json` or `Cargo.toml` are a
 | `github` | `github` | no | no | GitHub repository contents. |
 | `fs` | `fs` | no | no | Local filesystem. |
 
+## Option and capability notes
+
+Unsupported conditional, version, or recursive delete/copy/stat options reject with `ENOTSUP`; OpenDAL never silently drops them. The crate enables OpenDAL's standard simulation layer for capabilities derived from primitives (for example recursive delete on services with native list and delete), so simulated behavior only appears when the underlying service has the required operations and conditional options still follow the backend's real capabilities.
+
+Presign response overrides are forwarded to OpenDAL's `presign_read_with`, and each signing service applies only the query parameters it implements in OpenDAL 0.60:
+
+| Scheme | `overrideContentType` | `overrideContentDisposition` | `overrideCacheControl` |
+|---|---|---|---|
+| `s3`, `r2` | yes | yes | yes |
+| `gcs` | yes | yes | yes |
+| `oss` | no | yes | yes |
+| `azblob` | no | yes | no |
+| `http` (unauthenticated) | no | no | no |
+
+Conditional options exposed by this binding in the same OpenDAL 0.60 release vary by service:
+
+| Scheme | Delete options | Copy options | Stat options |
+|---|---|---|---|
+| `memory` | `recursive` | none (`copy` unsupported) | none |
+| `fs` | `recursive` | plain copy only (no conditions) | none |
+| `s3`, `r2` | `version` (not S3 Express), `ifMatch` | `ifNotExists`, `ifMatch` | `version` (not S3 Express), `ifMatch`, `ifNoneMatch` |
+| `gcs` | `version` | version conditions only (`ifNotExists`/`ifMatch`/`ifNoneMatch` reject) | `version`, `ifMatch`, `ifNoneMatch` |
+| `oss` | `version` | plain copy only (no conditions) | `version`, `ifMatch`, `ifNoneMatch` |
+| `azblob` | `ifMatch` | `ifNotExists`, `ifMatch`, `ifNoneMatch` | `ifMatch`, `ifNoneMatch` |
+
+Recursive delete (`delete(path, { recursive: true })`) is native on `memory`, `fs`, `webdav`, and `gdrive`; the crate's standard OpenDAL simulation layer also derives it from native recursive list plus delete on `s3`, `r2`, `gcs`, `oss`, and `azblob`. Other schemes may expose a different subset; treat `ENOTSUP` from a requested option as the backend capability answer, and use `deleteMany(paths)` for batch deletion where the backend supports it.
+
 ## Common service configs
 
 ### AWS S3 (`s3`)

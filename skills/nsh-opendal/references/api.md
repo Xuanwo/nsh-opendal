@@ -4,6 +4,8 @@ Matches `nsh-api/types/nsh-opendal.d.ts` and crate-root Rust exports.
 
 `openLister` / `StorageLister` require `nsh-opendal` 0.0.3+ or a source checkout containing them; the published 0.0.2 release does not include them.
 
+`deleteMany`, the `delete`/`copy`/`stat` options, `PresignReadOptions`, and `AbortSignal` cancellation also require `nsh-opendal` 0.0.3+ or a source checkout containing them. When migrating from 0.0.2, replace TSX `removeAll(path)` with `delete(path, { recursive: true })`; Rust callers must replace `Storage::remove_all` with `Storage::delete(path, Some(DeleteOptions { recursive: Some(true), ..Default::default() }))` and add the new trailing `Option<...>` argument (`None` for old behavior) to `Storage::{delete, stat, copy, presign_read}` (or use `opendal::Operator` directly).
+
 ## TSX Module: `"nsh-opendal"`
 
 ### `OpenDAL`
@@ -25,15 +27,15 @@ Matches `nsh-api/types/nsh-opendal.d.ts` and crate-root Rust exports.
 | `readText(path, options?)` | `Promise<string>` | UTF-8 text; invalid UTF-8 rejects with `EILSEQ`. |
 | `write(path, data, options?)` | `Promise<void>` | Creates or replaces object. |
 | `writeText(path, text, options?)` | `Promise<void>` | UTF-8 write helper. |
-| `stat(path)` | `Promise<Stat>` | `mode`, `isFile`, `isDir`, `contentLength`, optional `contentType`, `etag`, `lastModifiedMs`, `version`. |
+| `stat(path, options?)` | `Promise<Stat>` | `mode`, `isFile`, `isDir`, `contentLength`, optional `contentType`, `etag`, `lastModifiedMs`, `version`. `options`: `{ version?, ifMatch?, ifNoneMatch?, signal? }`; unsupported conditions reject with `ENOTSUP`. |
 | `exists(path)` | `Promise<boolean>` | Whether `path` exists. |
 | `list(path, options?)` | `Promise<Entry[]>` | `options`: `{ recursive?, limit?, startAfter? }`. Collects entries across pages before truncating to `limit`; `limit: 0` rejects with `ERR_OUT_OF_RANGE`. |
-| `delete(path)` | `Promise<void>` | Deletes a single object or empty directory. |
-| `removeAll(path)` | `Promise<void>` | Recursively removes `path` and descendants. |
+| `delete(path, options?)` | `Promise<void>` | Deletes an object or directory. `options`: `{ recursive?, version?, ifMatch? }` via OpenDAL `delete_with`; unsupported options reject with `ENOTSUP`. Use `{ recursive: true }` to remove a prefix and its descendants. |
+| `deleteMany(paths)` | `Promise<void>` | Deletes multiple paths via OpenDAL `delete_iter` / `Deleter` (backend batch deletion where supported). |
 | `createDir(path)` | `Promise<void>` | Creates directory marker (appends trailing `/` if missing). |
-| `copy(from, to)` | `Promise<void>` | Server-side copy (check `capabilities().copy`). |
+| `copy(from, to, options?)` | `Promise<void>` | Server-side copy (check `capabilities().copy`). `options`: `{ ifNotExists?, ifMatch?, ifNoneMatch?, signal? }`; unsupported conditions reject with `ENOTSUP`. |
 | `rename(from, to)` | `Promise<void>` | Server-side rename (check `capabilities().rename`). |
-| `presignRead(path, expiresSecs)` | `Promise<PresignedRequest>` | `{ method, url, headers }`; `expiresSecs` must be `> 0`. |
+| `presignRead(path, expiresSecs, options?)` | `Promise<PresignedRequest>` | `{ method, url, headers }`; `expiresSecs` must be `> 0`. `options`: `{ overrideContentType?, overrideContentDisposition?, overrideCacheControl? }`; override support is backend-specific. |
 | `presignWrite(path, expiresSecs)` | `Promise<PresignedRequest>` | `{ method, url, headers }`; `expiresSecs` must be `> 0`. |
 | `openLister(path, options?)` | `Promise<StorageLister>` | Streaming directory lister; same `ListOptions` as `list()`. `limit: 0` rejects with `ERR_OUT_OF_RANGE`. Prefer this over `list()` for large prefixes or early exit. |
 | `openReader(path, options?)` | `Promise<StorageReader>` | Streaming chunk reader. |
@@ -67,6 +69,14 @@ Matches `nsh-api/types/nsh-opendal.d.ts` and crate-root Rust exports.
 - **`ReadOptions`**: `{ offset?, length?, ifMatch?, ifNoneMatch?, version? }`
 - **`WriteOptions`**: `{ contentType?, cacheControl?, contentDisposition?, ifNotExists?, ifMatch? }`
 - **`ListOptions`**: `{ recursive?, limit?, startAfter? }`
+- **`DeleteOptions`**: `{ recursive?, version?, ifMatch? }`
+- **`PresignReadOptions`**: `{ overrideContentType?, overrideContentDisposition?, overrideCacheControl? }`
+- **`CopyOptions`**: `{ ifNotExists?, ifMatch?, ifNoneMatch?, signal? }`
+- **`StatOptions`**: `{ version?, ifMatch?, ifNoneMatch?, signal? }`
+
+### Cooperative cancellation
+
+`copy` and `stat` accept `signal?: AbortSignal`. Aborting drops the pending Rust future and rejects with `code: "ABORT_ERR"` and `name: "AbortError"`. A pre-aborted signal rejects before starting work; listeners are detached after normal completion, error, or abort; and one signal can cancel multiple concurrent operations. Cancellation is cooperative: it does not roll back a copy or other request already accepted by the remote service. A malformed signal (for example an unusable `removeEventListener`/`bind`) rejects before subscribing or starting work.
 
 ## Error codes
 

@@ -143,6 +143,44 @@ try {
 
 `next()` resolves to `null` at EOF or after `close()`; overlapping `next()` calls reject immediately with `TypeError`, and `limit: 0` rejects with `ERR_OUT_OF_RANGE`. `close()` waits for any pending `next()` to finish and does not cancel an in-flight request. `startAfter` follows the same rules as `list()`: backends that do not support it reject with `ENOTSUP`, and entry order is backend-defined, not a generic pagination cursor.
 
+### Delete objects and prefixes
+
+Use `deleteMany(paths)` to remove several keys through OpenDAL's `delete_iter` (which uses backend batch deletion where supported). `delete(path, options)` forwards `recursive`, `version`, and `ifMatch` to OpenDAL's `delete_with`; options the backend does not support reject with `ENOTSUP`. The older `removeAll(path)` method is removed; use `delete(path, { recursive: true })` for recursive deletion.
+
+```tsx
+await store.deleteMany(["tmp/a.txt", "tmp/b.txt"]);
+await store.delete("reports/2025/", { recursive: true });
+await store.delete("lock.json", { ifMatch: etag });
+```
+
+`deleteMany` and `delete(path, options)` require `nsh-opendal` 0.0.3+ or a source checkout containing them; published 0.0.2 only has single-path `delete(path)` and `removeAll(path)` (removed in 0.0.3).
+
+### Copy, conditional stat, and cooperative cancellation
+
+`copy(from, to, options)` and `stat(path, options)` accept OpenDAL's conditional options (`ifNotExists`, `ifMatch`, and `ifNoneMatch` on copy; `version`, `ifMatch`, and `ifNoneMatch` on stat) plus an optional JavaScript `AbortSignal` as `signal`. Conditions the backend does not support reject with `ENOTSUP` instead of being silently ignored.
+
+```tsx
+const controller = new AbortController();
+try {
+  await store.copy("uploads/draft.bin", "uploads/final.bin", {
+    ifNotExists: true,
+    signal: controller.signal,
+  });
+  const st = await store.stat("uploads/final.bin", {
+    ifMatch: etag,
+    signal: controller.signal,
+  });
+} catch (err) {
+  if (err.code === "ABORT_ERR") {
+    // err.name is "AbortError"; pending async work was dropped.
+  }
+}
+```
+
+Aborting rejects with `code: "ABORT_ERR"` and `name: "AbortError"` and drops the pending Rust future. A pre-aborted signal rejects before starting work; listeners are detached after normal completion, error, or abort; and one signal can be shared by concurrent operations. Cancellation is cooperative and does not roll back a copy or other request already accepted by the remote service. A malformed signal (for example a broken `removeEventListener`/`bind`) rejects before subscribing or starting work.
+
+`CopyOptions`, `StatOptions`, and `signal` require `nsh-opendal` 0.0.3+ or a source checkout; published 0.0.2 has only plain `copy(from, to)` and `stat(path)`.
+
 ### Display private images in `<Image>`
 
 Use `presignRead` when the backend supports presigning (S3, R2, OSS, GCS, Azblob), or fall back to reading bytes into a Blob URL (for WebDAV, Dropbox, GitHub, etc.):
@@ -157,6 +195,18 @@ if (store.capabilities().presignRead) {
   // <Image src={url} /> — call URL.revokeObjectURL(url) on cleanup
 }
 ```
+
+Pass response header overrides as the optional third argument:
+
+```tsx
+const { url } = await store.presignRead("reports/q4.pdf", 300, {
+  overrideContentType: "application/pdf",
+  overrideContentDisposition: 'attachment; filename="q4.pdf"',
+  overrideCacheControl: "private, max-age=300",
+});
+```
+
+OpenDAL forwards overrides to the signing backend, and support varies by service: S3, R2, and GCS support all three; OSS applies content disposition and cache control; Azblob applies content disposition only; HTTP ignores them. `PresignReadOptions` requires `nsh-opendal` 0.0.3+ or a source checkout; published 0.0.2 accepts only `presignRead(path, expiresSecs)`.
 
 ### Keep credentials and layers in Rust (`OpenDAL.named`)
 
@@ -295,6 +345,11 @@ This repository ships an agent skill in [`skills/nsh-opendal/`](skills/nsh-opend
 - **Range reads.** An explicit `length` in `read` / `readText` / `openReader` returns up to `length` bytes and stops cleanly at EOF rather than failing on shorter objects; `length: 0` returns empty bytes.
 - **Streaming lifecycle.** `StorageReader.next()` and `StorageLister.next()` reject overlapping calls immediately with a `TypeError`. `StorageLister.close()` waits for any pending `next()` to finish and does not cancel an in-flight request; `next()` resolves `null` at EOF or after `close()`. On `StorageWriter`, a failed or cancelled `close()` keeps the writer available for `abort()` while blocking further writes and closes until `abort()` succeeds; dropping an unclosed writer starts a best-effort background `abort()` when opened on a Tokio runtime.
 - **Feature compatibility with NSH JS crypto.** `s3`, `r2`, and `oss` enable only `reqsign`'s default HMAC signer so they resolve cleanly alongside `nsh-engine`'s default `js` feature. `gcs`, `gdrive`, and `azblob` enable `opendal/reqsign-rustcrypto`, which currently requires `rsa 0.10.0` (conflicting with `nsh-js`'s `crypto` feature on `rsa 0.10.0-rc.19`).
+
+## Migrating from 0.0.2
+
+- **TSX**: `removeAll(path)` is removed; use `delete(path, { recursive: true })`. Existing `delete(path)`, `stat(path)`, `copy(from, to)`, and `presignRead(path, expiresSecs)` calls keep working; the new options argument is optional. `deleteMany(paths)`, conditional options, presign response overrides, and `signal` cancellation are new in 0.0.3.
+- **Rust**: `Storage::remove_all` is removed; use `Storage::delete(path, Some(DeleteOptions { recursive: Some(true), ..Default::default() }))`. `Storage::{delete, stat, copy, presign_read}` now take an explicit trailing `Option<...>` options argument; pass `None` for the previous behavior, or use the re-exported `opendal::Operator` directly. `Storage::delete_many(paths)` is new.
 
 ## License
 

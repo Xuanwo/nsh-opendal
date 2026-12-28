@@ -10,6 +10,7 @@ use nsh_core::element::{JsError, JsObject, Later, class, module};
 use opendal::{EntryMode, Operator};
 use tokio::sync::Mutex;
 
+use crate::signal::{AbortSignal, aborted, with_signal};
 use crate::{error, service};
 
 /// Unified cloud and object storage powered by Apache OpenDAL.
@@ -98,6 +99,69 @@ pub struct ListOptions {
     /// support it; other backends reject with `ENOTSUP`. Entry order is
     /// backend-defined and not a generic pagination cursor.
     pub start_after: Option<String>,
+}
+
+/// Options for `Storage.delete`.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[prop(exact)]
+pub struct DeleteOptions {
+    /// Delete `path` and all entries under it via OpenDAL `delete_with`.
+    /// Requires backend support (`ENOTSUP` otherwise); a trailing `/` scopes
+    /// directory deletion consistently across services.
+    pub recursive: Option<bool>,
+    /// Delete this stored version instead of the current object. Requires a
+    /// backend that supports versioned deletes.
+    pub version: Option<String>,
+    /// Delete only when the current ETag matches. Requires a backend that
+    /// supports conditional deletes.
+    pub if_match: Option<String>,
+}
+
+/// Options for `Storage.presignRead`.
+///
+/// Response override support varies by backend; overrides are forwarded to
+/// OpenDAL's `presign_read_with` and only the parameters the signing backend
+/// implements take effect.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[prop(exact)]
+pub struct PresignReadOptions {
+    /// Override the response `Content-Type` query parameter.
+    pub override_content_type: Option<String>,
+    /// Override the response `Content-Disposition` query parameter.
+    pub override_content_disposition: Option<String>,
+    /// Override the response `Cache-Control` query parameter.
+    pub override_cache_control: Option<String>,
+}
+
+/// Options for `Storage.copy`.
+#[derive(Default, JsObject)]
+#[prop(exact)]
+pub struct CopyOptions {
+    /// Copy only when no object exists at the destination.
+    pub if_not_exists: Option<bool>,
+    /// Copy only when the destination ETag matches.
+    pub if_match: Option<String>,
+    /// Copy only when the destination ETag does not match.
+    pub if_none_match: Option<String>,
+    /// Optional JS `AbortSignal` to stop waiting cooperatively. Aborting drops
+    /// pending async work but does not roll back a copy already accepted by
+    /// the remote service.
+    pub(crate) signal: Option<AbortSignal>,
+}
+
+/// Options for `Storage.stat`.
+#[derive(Default, JsObject)]
+#[prop(exact)]
+pub struct StatOptions {
+    /// Stat this stored version instead of the current object.
+    pub version: Option<String>,
+    /// Stat only when the current ETag matches.
+    pub if_match: Option<String>,
+    /// Stat only when the current ETag does not match.
+    pub if_none_match: Option<String>,
+    /// Optional JS `AbortSignal` to stop waiting cooperatively. Aborting drops
+    /// pending async work without rolling back any remote state.
+    pub(crate) signal: Option<AbortSignal>,
 }
 
 /// Metadata of a single object or directory returned by `Storage.stat`.
@@ -289,15 +353,38 @@ impl Storage {
         self.write(path, text.into_bytes(), options)
     }
 
-    /// Returns metadata for `path`.
-    pub fn stat(&self, path: String) -> Result<Later<Stat>, JsError> {
+    /// Returns metadata for `path`. Optional `version`, `ifMatch`, and
+    /// `ifNoneMatch` conditions reject with `ENOTSUP` when the backend lacks
+    /// that capability; an optional `signal` stops waiting cooperatively.
+    pub fn stat(&self, path: String, options: Option<StatOptions>) -> Result<Later<Stat>, JsError> {
+        let StatOptions {
+            version,
+            if_match,
+            if_none_match,
+            signal,
+        } = options.unwrap_or_default();
+        if signal.as_ref().is_some_and(AbortSignal::is_aborted) {
+            return Err(aborted());
+        }
         let op = self.op.clone();
         Ok(Later::new::<JsError>(async move {
-            let meta = op
-                .stat(&path)
-                .await
-                .map_err(|err| error::from_opendal(err, "stat", Some(&path)))?;
-            Ok(stat_from_meta(&meta))
+            let work = async {
+                let mut req = op.stat_with(&path);
+                if let Some(ref version) = version {
+                    req = req.version(version);
+                }
+                if let Some(ref etag) = if_match {
+                    req = req.if_match(etag);
+                }
+                if let Some(ref etag) = if_none_match {
+                    req = req.if_none_match(etag);
+                }
+                let meta = req
+                    .await
+                    .map_err(|err| error::from_opendal(err, "stat", Some(&path)))?;
+                Ok(stat_from_meta(&meta))
+            };
+            with_signal(signal, work).await
         }))
     }
 
@@ -330,24 +417,44 @@ impl Storage {
         ))
     }
 
-    /// Deletes a single object or empty directory at `path`.
-    pub fn delete(&self, path: String) -> Result<Later<()>, JsError> {
+    /// Deletes an object or directory at `path`, optionally recursively or
+    /// with version and ETag conditions. Unsupported options reject with
+    /// `ENOTSUP`.
+    pub fn delete(
+        &self,
+        path: String,
+        options: Option<DeleteOptions>,
+    ) -> Result<Later<()>, JsError> {
+        let DeleteOptions {
+            recursive,
+            version,
+            if_match,
+        } = options.unwrap_or_default();
         let op = self.op.clone();
         Ok(Later::new(async move {
-            op.delete(&path)
-                .await
+            let mut req = op.delete_with(&path);
+            if recursive.unwrap_or(false) {
+                req = req.recursive(true);
+            }
+            if let Some(ref version) = version {
+                req = req.version(version);
+            }
+            if let Some(ref etag) = if_match {
+                req = req.if_match(etag);
+            }
+            req.await
                 .map_err(|err| error::from_opendal(err, "delete", Some(&path)))
         }))
     }
 
-    /// Recursively removes `path` and all entries under it.
-    pub fn remove_all(&self, path: String) -> Result<Later<()>, JsError> {
+    /// Deletes multiple paths using OpenDAL `delete_iter` / `Deleter`, which
+    /// uses backend batch deletion where supported.
+    pub fn delete_many(&self, paths: Vec<String>) -> Result<Later<()>, JsError> {
         let op = self.op.clone();
         Ok(Later::new(async move {
-            op.delete_with(&path)
-                .recursive(true)
+            op.delete_iter(paths)
                 .await
-                .map_err(|err| error::from_opendal(err, "removeAll", Some(&path)))
+                .map_err(|err| error::from_opendal(err, "deleteMany", None))
         }))
     }
 
@@ -367,14 +474,43 @@ impl Storage {
         }))
     }
 
-    /// Copies an object from `from` to `to`.
-    pub fn copy(&self, from: String, to: String) -> Result<Later<()>, JsError> {
+    /// Copies an object from `from` to `to`. Optional destination conditions
+    /// reject with `ENOTSUP` when the backend lacks that capability; an
+    /// optional `signal` stops waiting cooperatively without rolling back a
+    /// remote copy already accepted by the service.
+    pub fn copy(
+        &self,
+        from: String,
+        to: String,
+        options: Option<CopyOptions>,
+    ) -> Result<Later<()>, JsError> {
+        let CopyOptions {
+            if_not_exists,
+            if_match,
+            if_none_match,
+            signal,
+        } = options.unwrap_or_default();
+        if signal.as_ref().is_some_and(AbortSignal::is_aborted) {
+            return Err(aborted());
+        }
         let op = self.op.clone();
         Ok(Later::new(async move {
-            op.copy(&from, &to)
-                .await
-                .map(|_| ())
-                .map_err(|err| error::from_opendal(err, "copy", Some(&from)))
+            let work = async {
+                let mut req = op.copy_with(&from, &to);
+                if if_not_exists.unwrap_or(false) {
+                    req = req.if_not_exists(true);
+                }
+                if let Some(ref etag) = if_match {
+                    req = req.if_match(etag);
+                }
+                if let Some(ref etag) = if_none_match {
+                    req = req.if_none_match(etag);
+                }
+                req.await
+                    .map(|_| ())
+                    .map_err(|err| error::from_opendal(err, "copy", Some(&from)))
+            };
+            with_signal(signal, work).await
         }))
     }
 
@@ -389,13 +525,16 @@ impl Storage {
     }
 
     /// Generates a presigned HTTP request for reading `path`, valid for
-    /// `expiresSecs` seconds. Rejects with `ENOTSUP` on backends without
-    /// presign support (check `capabilities().presignRead`, or fall back to
-    /// `read()` with a Blob URL).
+    /// `expiresSecs` seconds, optionally overriding response headers through
+    /// `presign_read_with`. Response override support varies by signing
+    /// backend. Rejects with `ENOTSUP` on backends without presign support
+    /// (check `capabilities().presignRead`, or fall back to `read()` with a
+    /// Blob URL).
     pub fn presign_read(
         &self,
         path: String,
         expires_secs: u64,
+        options: Option<PresignReadOptions>,
     ) -> Result<Later<PresignedRequest>, JsError> {
         if expires_secs == 0 {
             return Err(
@@ -403,10 +542,24 @@ impl Storage {
                     .with_code("ERR_OUT_OF_RANGE"),
             );
         }
+        let PresignReadOptions {
+            override_content_type,
+            override_content_disposition,
+            override_cache_control,
+        } = options.unwrap_or_default();
         let op = self.op.clone();
         Ok(Later::new::<JsError>(async move {
-            let req = op
-                .presign_read(&path, Duration::from_secs(expires_secs))
+            let mut req = op.presign_read_with(&path, Duration::from_secs(expires_secs));
+            if let Some(ref value) = override_content_type {
+                req = req.override_content_type(value);
+            }
+            if let Some(ref value) = override_content_disposition {
+                req = req.override_content_disposition(value);
+            }
+            if let Some(ref value) = override_cache_control {
+                req = req.override_cache_control(value);
+            }
+            let req = req
                 .await
                 .map_err(|err| error::from_opendal(err, "presignRead", Some(&path)))?;
             Ok(presigned_from_opendal(req))

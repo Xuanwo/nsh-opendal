@@ -1,6 +1,15 @@
 # The version of nsh-opendal that first offered each declaration and member of
 # nsh-api/types/, by the names `nsh compat` reports them. Written by
 # `nsh compat record`: do not edit.
+nsh-opendal.d.ts: CopyOptions 0.0.3
+nsh-opendal.d.ts: CopyOptions.ifMatch 0.0.3
+nsh-opendal.d.ts: CopyOptions.ifNoneMatch 0.0.3
+nsh-opendal.d.ts: CopyOptions.ifNotExists 0.0.3
+nsh-opendal.d.ts: CopyOptions.signal 0.0.3
+nsh-opendal.d.ts: DeleteOptions 0.0.3
+nsh-opendal.d.ts: DeleteOptions.ifMatch 0.0.3
+nsh-opendal.d.ts: DeleteOptions.recursive 0.0.3
+nsh-opendal.d.ts: DeleteOptions.version 0.0.3
 nsh-opendal.d.ts: Entry 0.0.1
 nsh-opendal.d.ts: Entry.contentLength 0.0.1
 nsh-opendal.d.ts: Entry.isDir 0.0.1
@@ -17,6 +26,10 @@ nsh-opendal.d.ts: OpenDALModule 0.0.1
 nsh-opendal.d.ts: OpenDALModule.availableServices 0.0.1
 nsh-opendal.d.ts: OpenDALModule.named 0.0.1
 nsh-opendal.d.ts: OpenDALModule.open 0.0.1
+nsh-opendal.d.ts: PresignReadOptions 0.0.3
+nsh-opendal.d.ts: PresignReadOptions.overrideCacheControl 0.0.3
+nsh-opendal.d.ts: PresignReadOptions.overrideContentDisposition 0.0.3
+nsh-opendal.d.ts: PresignReadOptions.overrideContentType 0.0.3
 nsh-opendal.d.ts: PresignedRequest 0.0.1
 nsh-opendal.d.ts: PresignedRequest.headers 0.0.1
 nsh-opendal.d.ts: PresignedRequest.method 0.0.1
@@ -36,12 +49,18 @@ nsh-opendal.d.ts: Stat.isFile 0.0.1
 nsh-opendal.d.ts: Stat.lastModifiedMs 0.0.1
 nsh-opendal.d.ts: Stat.mode 0.0.1
 nsh-opendal.d.ts: Stat.version 0.0.1
+nsh-opendal.d.ts: StatOptions 0.0.3
+nsh-opendal.d.ts: StatOptions.ifMatch 0.0.3
+nsh-opendal.d.ts: StatOptions.ifNoneMatch 0.0.3
+nsh-opendal.d.ts: StatOptions.signal 0.0.3
+nsh-opendal.d.ts: StatOptions.version 0.0.3
 nsh-opendal.d.ts: Storage 0.0.1
 nsh-opendal.d.ts: Storage.[Symbol.dispose 0.0.1
 nsh-opendal.d.ts: Storage.capabilities 0.0.1
 nsh-opendal.d.ts: Storage.copy 0.0.1
 nsh-opendal.d.ts: Storage.createDir 0.0.1
 nsh-opendal.d.ts: Storage.delete 0.0.1
+nsh-opendal.d.ts: Storage.deleteMany 0.0.3
 nsh-opendal.d.ts: Storage.dispose 0.0.1
 nsh-opendal.d.ts: Storage.exists 0.0.1
 nsh-opendal.d.ts: Storage.get root 0.0.1
@@ -55,7 +74,6 @@ nsh-opendal.d.ts: Storage.presignWrite 0.0.1
 nsh-opendal.d.ts: Storage.private 0.0.1
 nsh-opendal.d.ts: Storage.read 0.0.1
 nsh-opendal.d.ts: Storage.readText 0.0.1
-nsh-opendal.d.ts: Storage.removeAll 0.0.1
 nsh-opendal.d.ts: Storage.rename 0.0.1
 nsh-opendal.d.ts: Storage.stat 0.0.1
 nsh-opendal.d.ts: Storage.write 0.0.1

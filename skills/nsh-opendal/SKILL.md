@@ -141,6 +141,16 @@ if (store.capabilities().presignRead) {
 }
 ```
 
+To override response headers on a presigned GET, pass the optional third argument. Support is backend-specific: S3, R2, and GCS apply `overrideContentType`, `overrideContentDisposition`, and `overrideCacheControl`; OSS applies disposition and cache control; Azblob applies disposition only; HTTP ignores them. `PresignReadOptions` requires `nsh-opendal` 0.0.3+ or a source checkout; published 0.0.2 accepts only `presignRead(path, expiresSecs)`.
+
+```tsx
+const { url } = await store.presignRead("reports/q4.pdf", 300, {
+  overrideContentType: "application/pdf",
+  overrideContentDisposition: 'attachment; filename="q4.pdf"',
+  overrideCacheControl: "private, max-age=300",
+});
+```
+
 ### 4. Host-managed credentials in Rust (`NamedOperators`)
 
 ```rust
@@ -181,6 +191,29 @@ UpdaterRouter::new()
     .install();
 ```
 
+### 6. Delete options, conditional copy/stat, and cancellation
+
+`deleteMany(paths)` uses OpenDAL `delete_iter` / `Deleter` (backend batch deletion where supported). `delete(path, options)` forwards `recursive`, `version`, and `ifMatch` to `delete_with`; recursive deletion uses `delete(path, { recursive: true })` (the older `removeAll(path)` is removed). `copy(from, to, options)` and `stat(path, options)` forward conditional options and accept an optional JS `AbortSignal` as `signal`.
+
+```tsx
+await store.deleteMany(["tmp/a.txt", "tmp/b.txt"]);
+await store.delete("reports/2025/", { recursive: true });
+
+const controller = new AbortController();
+await store.copy("uploads/draft.bin", "uploads/final.bin", {
+  ifNotExists: true,
+  signal: controller.signal,
+});
+const st = await store.stat("uploads/final.bin", {
+  ifMatch: etag,
+  signal: controller.signal,
+});
+```
+
+Unsupported conditional or recursive options reject with `ENOTSUP`; options are never silently dropped. Aborting rejects with `code: "ABORT_ERR"` and `name: "AbortError"` and drops pending async work, but does not roll back a remote request already accepted by the service. A pre-aborted signal rejects before work starts; listeners are detached after completion, error, or abort; and shared signals abort all concurrent operations using them.
+
+`deleteMany`, `delete`/`copy`/`stat` options, and `signal` require `nsh-opendal` 0.0.3+ or a source checkout; published 0.0.2 only has single-path `delete(path)`, `removeAll(path)`, plain `copy(from, to)`, and plain `stat(path)`. When migrating from 0.0.2, replace TSX `removeAll(path)` with `delete(path, { recursive: true })`; Rust callers must remove `Storage::remove_all` and add the trailing `Option<...>` argument (`None` for old behavior) to `Storage::{delete, stat, copy, presign_read}`.
+
 ## Sharp edges and rules
 
 - **Always enable the service feature**: calling `OpenDAL.open("s3", ...)` without `"s3"` in `features` throws `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. Check `OpenDAL.availableServices()` when supporting user-selected backends.
@@ -190,7 +223,9 @@ UpdaterRouter::new()
 - **Lister lifecycle**: `next()` resolves `null` at EOF or after `close()`. `close()` releases the underlying lister but waits for any pending `next()` to finish and does not cancel an in-flight request. Use `openLister()` instead of `list()` when you may stop early.
 - **Abort after failed `writer.close()`**: a failed or cancelled `close()` blocks further `write()`/`close()` calls until `abort()` succeeds; `abort()` can be retried.
 - **Listing options (`limit`, `startAfter`)**: `limit` and `startAfter` apply to both `list()` and `openLister()`. `list()` collects entries across pages before truncating to `limit`; use `openLister()` for large prefixes or early exit. `startAfter` is forwarded to backends that support it, but OpenDAL does not provide a universal sorted order across entries (for example, S3/R2/OSS/GCS group directories and files separately within a page, and `azblob`, `webdav`, `gdrive`, `dropbox`, and `github` reject `startAfter` with `ENOTSUP`). Do not treat the last entry's `path` as a generic pagination cursor.
-- **Check capabilities before optional ops**: `writeCanMulti`, `copy`, `rename`, `createDir`, `presignRead`, and `presignWrite` vary by backend (`memory` rejects `copy` with `ENOTSUP`, and `webdav` uses a one-shot writer so multi-chunk `writer.write()` rejects with `ENOTSUP`).
+- **Check capabilities before optional ops**: `writeCanMulti`, `copy`, `rename`, `createDir`, `presignRead`, and `presignWrite` vary by backend (`memory` rejects `copy` with `ENOTSUP`, and `webdav` uses a one-shot writer so multi-chunk `writer.write()` rejects with `ENOTSUP`). Conditional delete/copy/stat options and recursive delete also reject with `ENOTSUP` when the backend lacks that capability; see [references/services.md](references/services.md).
+- **Presign response overrides are backend-specific**: OpenDAL only applies the override query parameters implemented by the signing service; unsupported overrides are not applied.
+- **Cooperative cancellation**: `copy` and `stat` accept `signal`; abort drops pending async work and detaches the listener. It does not undo operations already accepted by the remote service, and malformed signals reject before subscribing or starting work.
 - **Keep `nsh-api/` in sync when modifying the crate itself**: CI runs `nsh compat check --features memory`.
 
 ## References
