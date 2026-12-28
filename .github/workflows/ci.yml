@@ -47,6 +47,23 @@ jobs:
       # build.
       - run: nsh compat check --features memory
 
+  consumer-e2e:
+    name: Consumer E2E (nsh CLI)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: native-shell/setup-nsh@v1
+        with:
+          # Match the nsh-core 0.11 requirement in Cargo.toml.
+          version: "0.11"
+      - name: Check and test examples/tsx-app
+        working-directory: examples/tsx-app
+        env:
+          RUSTFLAGS: ""
+        run: |
+          nsh check
+          nsh test
+
   ios:
     name: Clippy (iOS)
     runs-on: macos-latest

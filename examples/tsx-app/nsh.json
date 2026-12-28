@@ -1,0 +1,12 @@
+{
+  "name": "nsh-opendal-example",
+  "id": "com.example.nshopendal",
+  "version": "1.0.0",
+  "build": 1,
+  "dependencies": {
+    "nsh-opendal": {
+      "path": "../..",
+      "features": ["memory", "s3", "r2", "oss"]
+    }
+  }
+}

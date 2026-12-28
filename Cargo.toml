@@ -8,6 +8,7 @@ license = "Apache-2.0"
 repository = "https://github.com/native-shell/nsh-opendal"
 homepage = "https://github.com/native-shell/nsh-opendal"
 readme = "README.md"
+exclude = ["/examples/"]
 keywords = ["nshm", "nsh", "opendal", "storage", "s3"]
 categories = ["api-bindings", "filesystem", "gui"]
 
