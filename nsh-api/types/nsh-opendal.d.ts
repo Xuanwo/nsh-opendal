@@ -12,7 +12,7 @@ export interface CopyOptions {
   signal?: AbortSignal | null;
 }
 
-/** Options for `Storage.delete`. Deletion is not transactional. Conditions combined with `recursive` are not a portable guard for descendants: OpenDAL's simulated recursion forwards them to each matched item (so a later failure can leave earlier deletions applied), while a backend with native recursive delete can issue one conditional DELETE for the collection/prefix (for example WebDAV), where a matching collection ETag does not protect modified children. Delete individual objects with conditions when each child must be checked. */
+/** Options for `Storage.delete`. Deletion is not transactional. Conditions combined with `recursive` are not a portable guard for descendants: OpenDAL's simulated recursion forwards them to each matched item (so a later failure can leave earlier deletions applied), while a backend with native recursive delete can issue one conditional DELETE for the collection/prefix (for example WebDAV), where a matching collection ETag does not protect modified children. Delete individual objects with conditions when each child must be checked. On WebDAV, DELETE on a collection is always `Depth: infinity`, so even non-recursive `delete("dir/")` and collection paths in `deleteMany` remove the collection's members. */
 export interface DeleteOptions {
   /** Delete `path` and all entries under it via OpenDAL `delete_with`. Requires backend support (`ENOTSUP` otherwise). Use a trailing `/` when targeting a directory: without it, prefix-based services such as `memory` also match sibling prefixes (`"a"` also matches `"ab/"`). Conditions with `recursive` do not protect descendants on native recursive backends. */
   recursive?: boolean | null;
@@ -22,7 +22,7 @@ export interface DeleteOptions {
   ifMatch?: string | null;
 }
 
-/** A single entry returned by `Storage.list`. */
+/** A single entry returned by `Storage.list` and `Storage.openLister`. */
 export interface Entry {
   /** Full path relative to the operator root. */
   path: string;
@@ -36,6 +36,10 @@ export interface Entry {
   isDir: boolean;
   /** Content length in bytes when provided by listing metadata. */
   contentLength: number;
+  /** Last modification timestamp in milliseconds since the Unix epoch, when provided by listing metadata. */
+  lastModifiedMs?: number | null;
+  /** Entity tag from listing metadata, if known. */
+  etag?: string | null;
 }
 
 /** Options for `Storage.list` and `Storage.openLister`. */
@@ -100,6 +104,18 @@ export interface Stat {
   lastModifiedMs?: number | null;
   /** Object version identifier, if known. */
   version?: string | null;
+  /** Cache-Control header value, if known. */
+  cacheControl?: string | null;
+  /** Content-Disposition header value, if known. */
+  contentDisposition?: string | null;
+  /** Content-Encoding header value, if known. */
+  contentEncoding?: string | null;
+  /** Content-Language header value, if known. */
+  contentLanguage?: string | null;
+  /** Content-MD5 value reported by the backend, if known. */
+  contentMd5?: string | null;
+  /** Custom user metadata entries reported by the backend, if known. */
+  userMetadata?: Record<string, string> | null;
 }
 
 /** Options for `Storage.stat`. */
@@ -148,10 +164,20 @@ export interface WriteOptions {
   cacheControl?: string | null;
   /** Content-Disposition header value. */
   contentDisposition?: string | null;
+  /** Content-Encoding header value (for example `"gzip"`). */
+  contentEncoding?: string | null;
+  /** Content-Language header value (for example `"en"`). */
+  contentLanguage?: string | null;
+  /** Custom user metadata entries. Requires backend support for `write_with_user_metadata`; unsupported backends reject with `ENOTSUP`. */
+  userMetadata?: Record<string, string> | null;
   /** Write only when the target object does not already exist. */
   ifNotExists?: boolean | null;
   /** Optional ETag to pass as `If-Match`. */
   ifMatch?: string | null;
+  /** Multipart part size in bytes. Must be a positive integer. */
+  chunk?: number | null;
+  /** Maximum concurrent in-flight multipart uploads. Must be a positive integer. */
+  concurrent?: number | null;
 }
 
 /** Unified cloud and object storage powered by Apache OpenDAL. */
@@ -191,9 +217,9 @@ export declare class Storage {
   exists(path: string): Promise<boolean>;
   /** Lists entries under `path`. Pass `{ recursive: true }` for all descendants; `startAfter` is forwarded where supported by the backend with no universal ordering guarantee. */
   list(path: string, options?: ListOptions | null): Promise<(Entry)[]>;
-  /** Deletes an object or directory at `path`, optionally recursively or with version and ETag conditions. Unsupported options reject with `ENOTSUP`. Use a trailing `/` for directory prefixes; deletion is not transactional and can partially apply before a failure. Recursive conditions are not a portable guard for descendants: simulated recursion checks each matched item, while native recursive backends (such as WebDAV) can apply one conditional DELETE to the collection. */
+  /** Deletes an object or directory at `path`, optionally recursively or with version and ETag conditions. Unsupported options reject with `ENOTSUP`. Use a trailing `/` for directory prefixes; deletion is not transactional and can partially apply before a failure. Recursive conditions are not a portable guard for descendants: simulated recursion checks each matched item, while native recursive backends (such as WebDAV) can apply one conditional DELETE to the collection. On WebDAV, deleting a collection path removes its members regardless of `recursive`. */
   delete(path: string, options?: DeleteOptions | null): Promise<void>;
-  /** Deletes multiple paths using OpenDAL `delete_iter` / `Deleter`, which uses backend batch deletion where supported. Paths carry no per-item options or conditions, and deletion is not atomic: an error can leave earlier paths deleted, or a backend batch partially applied, with no rollback. */
+  /** Deletes multiple paths using OpenDAL `delete_iter` / `Deleter`, which uses backend batch deletion where supported. Paths carry no per-item options or conditions, and deletion is not atomic: an error can leave earlier paths deleted, or a backend batch partially applied, with no rollback. On WebDAV, a collection path deletes its members even though `deleteMany` has no recursive option. */
   deleteMany(paths: (string)[]): Promise<void>;
   /** Creates a directory marker at `path` (a trailing `/` is appended if missing). */
   createDir(path: string): Promise<void>;

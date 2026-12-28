@@ -7,7 +7,7 @@ Unified cloud and object storage for [Native Shell (NSH)](https://github.com/lon
 
 Read, write, stream, list, and presign objects across S3, Cloudflare R2, MinIO, Aliyun OSS, GCS, Azure Blob, WebDAV, HTTP, Google Drive, Dropbox, OneDrive, GitHub, local filesystem, and in-memory storage — with one API from TSX and Rust.
 
-It is an [nshm](https://longbridge.github.io/nsh/docs/nshm), so a TSX app needs no Rust code of its own. The crate targets **NSH 0.11** and **Apache OpenDAL 0.60**.
+It is an [nshm](https://longbridge.github.io/nsh/docs/nshm), so a TSX app needs no Rust code of its own. The crate targets **NSH 0.11** and **Apache OpenDAL 0.60**; the latest published release is 0.0.2.
 
 ## Quick start
 
@@ -23,7 +23,7 @@ Or from GitHub:
 nsh add github:native-shell/nsh-opendal --features s3
 ```
 
-The published 0.0.2 release does not include `openLister` / `StorageLister`; that API requires `nsh-opendal` 0.0.3+ or a source checkout containing it. To install from a local source checkout with `openLister`:
+The published 0.0.2 release does not include `openLister` / `StorageLister`, listing entry metadata, the expanded `Stat`/`WriteOptions` fields and multipart tuning, operation options, `deleteMany`, presign response overrides, or cooperative cancellation documented below; those require `nsh-opendal` 0.0.3+ or a source checkout containing them. To install from a local source checkout:
 
 ```sh
 nsh add --path ../nsh-opendal --features s3
@@ -133,7 +133,7 @@ try {
   for (;;) {
     const entry = await lister.next();
     if (entry === null) break;
-    // process entry
+    // process entry: entry.lastModifiedMs / entry.etag come from listing metadata when available
   }
 } finally {
   await lister.close();
@@ -143,11 +143,42 @@ try {
 
 `next()` resolves to `null` at EOF or after `close()`; overlapping `next()` calls reject immediately with `TypeError`, and `limit: 0` rejects with `ERR_OUT_OF_RANGE`. `close()` waits for any pending `next()` to finish and does not cancel an in-flight request. `startAfter` follows the same rules as `list()`: backends that do not support it reject with `ENOTSUP`, and entry order is backend-defined, not a generic pagination cursor.
 
+Entries from both `list()` and `openLister()` include `lastModifiedMs` and `etag` when the backend provides them in listing metadata, without extra `stat()` calls. These fields are source-only until the next release and are omitted when the backend does not report them.
+
+### Write HTTP metadata and tune multipart uploads
+
+The expanded `Entry`, `Stat`, and `WriteOptions` fields documented here are source-only until the next release; the published 0.0.2 crate does not include them. Existing TSX calls remain compatible because the added fields are optional. Rust callers that construct these structs with struct literals or destructure them exhaustively must account for the new fields: use `..` in patterns and `..Default::default()` when building `WriteOptions` (or specify the new fields).
+
+`write`, `writeText`, and `openWriter` accept HTTP metadata (`contentEncoding`, `contentLanguage`), custom `userMetadata`, and multipart tuning (`chunk`, `concurrent`). `stat()` returns `cacheControl`, `contentDisposition`, `contentEncoding`, `contentLanguage`, `contentMd5`, and `userMetadata` when the backend provides them:
+
+```tsx
+const writer = await store.openWriter("archive.tar", {
+  contentType: "application/x-tar",
+  contentEncoding: "identity",
+  contentLanguage: "en",
+  userMetadata: { owner: "alice", project: "backups" },
+  chunk: 8 * 1024 * 1024,
+  concurrent: 4,
+});
+try {
+  await writer.write(chunkBytes);
+  await writer.close();
+} finally {
+  writer.dispose();
+}
+
+const meta = await store.stat("archive.tar");
+// meta.contentEncoding === "identity"
+// meta.userMetadata.owner === "alice"
+```
+
+`chunk` and `concurrent` accept whole JS numbers that fit `u64`, then convert to platform `usize`: `0` rejects with `ERR_OUT_OF_RANGE`; negative, fractional, non-finite, or out-of-`u64` numbers fail JS argument conversion with `TypeError` (no error `code`); and a whole number that fits `u64` but exceeds `usize::MAX` on a 32-bit target rejects with `ERR_OUT_OF_RANGE` before OpenDAL is called. On 64-bit targets every `u64` value fits `usize`. Supplying `userMetadata` (including an empty object) requires backend support for OpenDAL's `write_with_user_metadata`; unsupported backends reject with `ENOTSUP`. Optional metadata fields the backend does not report are omitted from the returned objects.
+
 ### Delete objects and prefixes
 
 Use `deleteMany(paths)` to remove several keys through OpenDAL's `delete_iter` (which uses backend batch deletion where supported). Paths carry no per-item options or conditions, and deletion is not atomic: an error can leave earlier paths deleted (or part of a backend batch applied) with no rollback. `delete(path, options)` forwards `recursive`, `version`, and `ifMatch` to OpenDAL's `delete_with`; options the backend does not support reject with `ENOTSUP`. The older `removeAll(path)` method is removed; use `delete(path, { recursive: true })` for recursive deletion.
 
-Use a trailing `/` when deleting a directory prefix. Without it, prefix-based services such as `memory` also match sibling prefixes (`delete("a", { recursive: true })` also removes `ab/...`). Recursive deletion is not transactional, and conditions with `recursive` are not a portable guard for descendants: OpenDAL's simulated recursion forwards conditions to each matched item (a later failure leaves earlier deletions applied), while a backend with native recursive delete can issue one conditional DELETE on the collection. For example, WebDAV applies the collection's `If-Match` to a single collection DELETE, so a matching collection ETag does not protect modified children. Delete individual objects with conditions when child-level checks are required.
+Use a trailing `/` when deleting a directory prefix. Without it, prefix-based services such as `memory` also match sibling prefixes (`delete("a", { recursive: true })` also removes `ab/...`). Recursive deletion is not transactional, and conditions with `recursive` are not a portable guard for descendants: OpenDAL's simulated recursion forwards conditions to each matched item (a later failure leaves earlier deletions applied), while a backend with native recursive delete can issue one conditional DELETE on the collection. For example, WebDAV applies the collection's `If-Match` to a single collection DELETE, so a matching collection ETag does not protect modified children. On WebDAV, DELETE on a collection is always `Depth: infinity`, so a non-recursive `delete("dir/")` and collection paths passed to `deleteMany` also remove the collection's members. Delete individual objects with conditions when child-level checks are required.
 
 ```tsx
 await store.deleteMany(["tmp/a.txt", "tmp/b.txt"]);
@@ -322,7 +353,34 @@ Only the features you enable are compiled into your app:
 
 ## Error codes
 
-OpenDAL failures reject with an `Error` carrying Node/NSH-style `code`, `syscall`, and `path` fields:
+OpenDAL failures reject with an `Error` carrying Node/NSH-style `code`, `kind`, `temporary`, `syscall`, and `path` fields:
+
+- `code`: stable Node/NSH-style code from the table below; branch on it independently of `kind` (`code` is the NSH/Node-style classification, while `kind` is OpenDAL's raw `ErrorKind`).
+- `kind`: the OpenDAL `ErrorKind` name (for example `"NotFound"`, `"ConditionNotMatch"`, or `"RateLimited"`).
+- `temporary`: the boolean from `opendal::Error::is_temporary()`, independent of `code` and `kind`. OpenDAL marks an error temporary when a layer that retains state can safely replay the same operation method; it does not mean an arbitrary JS call or broader workflow is safe to retry. Permanent and persistent errors are `false`. A service may mark the same kind temporary in some responses (for example, OpenDAL's TOS service can mark a 409 `ConditionNotMatch` temporary), so do not infer `temporary` from `kind` or `code`.
+- `syscall`: the operation that failed (`"read"`, `"write"`, `"open"`, ...).
+- `path`: the requested path when the operation has one.
+
+`ConditionNotMatch` rejects with `code: "ERR_CONDITION_NOT_MATCH"` (`kind: "ConditionNotMatch"`): a caller-supplied precondition (`ifNotExists`, `ifMatch`, ...) failed, so fail and re-evaluate the current state (for example, re-stat and refresh the ETag or version) instead of retrying the same call unchanged. `temporary` is independent of `code` and `kind`: some services can mark a `ConditionNotMatch` temporary, but it remains only a hint about OpenDAL's retry classification; retry only when the application can safely replay the call with fresh state. `RateLimited` retains `code: "EAGAIN"`:
+
+```tsx
+try {
+  await store.writeText("state.json", data, { ifNotExists: true });
+} catch (err) {
+  if (err.code === "ERR_CONDITION_NOT_MATCH") {
+    // Failed precondition (kind: "ConditionNotMatch"). temporary is separate
+    // (some services can mark a 409 condition mismatch temporary).
+    // Do not retry this write unchanged; fail, or re-evaluate current state.
+  } else if (err.code === "EAGAIN" && err.temporary) {
+    // Rate limited (kind: "RateLimited"). Retry with backoff only if the
+    // application can safely replay this call with fresh state.
+  }
+}
+```
+
+A failed reader or lister stream ends, so later `next()` calls return `null`; a failed `StorageWriter.close()` blocks further writes and closes until `abort()` succeeds. These handles do not transparently resume or replay a failed call.
+
+Migration from 0.0.2: condition failures previously used `code: "EAGAIN"`, shared with rate limiting. Switch conditional-operation branches from `EAGAIN` to `ERR_CONDITION_NOT_MATCH` and re-evaluate state instead of retrying unchanged; `EAGAIN` now means rate limiting. `kind`, `temporary`, and `ERR_CONDITION_NOT_MATCH` are available only in a source checkout containing this change; published 0.0.2 and earlier source builds expose only `code`, `syscall`, and `path`. Binding-generated errors (such as `EILSEQ`, argument validation `ERR_OUT_OF_RANGE`, a missing `OpenDAL.named` operator, or `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`) also omit `kind` and `temporary`.
 
 | Code | Meaning |
 |---|---|
@@ -332,11 +390,14 @@ OpenDAL failures reject with an `Error` carrying Node/NSH-style `code`, `syscall
 | `EISDIR` / `ENOTDIR` | Entry type mismatch |
 | `ENOTSUP` | Operation not supported by the selected backend |
 | `EINVAL` | Invalid configuration, same-file operation, or closed writer |
-| `EAGAIN` | Condition not matched (`ifNotExists` / `ifMatch`) or rate limited |
+| `EAGAIN` | Rate limited (`RateLimited`) |
+| `ERR_CONDITION_NOT_MATCH` | A supplied precondition (`ifNotExists` / `ifMatch`) failed; re-evaluate state instead of retrying unchanged |
 | `EILSEQ` | Invalid UTF-8 in `readText` |
-| `ERR_OUT_OF_RANGE` | Invalid range, zero `limit`, or zero `expiresSecs` |
+| `ERR_OUT_OF_RANGE` | Invalid range, zero `limit`, zero `expiresSecs`, zero `chunk`/`concurrent`, or `chunk`/`concurrent` above platform `usize` on 32-bit |
 | `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` | Requested scheme was not enabled at compile time |
 | `EIO` | Other backend or transport error |
+
+Negative, fractional, non-finite, or out-of-`u64` JS numbers for `chunk`/`concurrent` fail argument conversion with `TypeError` instead of one of these codes.
 
 ## Agent skill
 
@@ -353,9 +414,10 @@ This repository ships an agent skill in [`skills/nsh-opendal/`](skills/nsh-opend
 
 ## Migrating from 0.0.2
 
-- **TSX**: `removeAll(path)` is removed; use `delete(path, { recursive: true })`. Existing `delete(path)`, `stat(path)`, `copy(from, to)`, and `presignRead(path, expiresSecs)` calls keep working; the new options argument is optional. `deleteMany(paths)`, conditional options, presign response overrides, and `signal` cancellation are new in 0.0.3.
-- **Rust**: `Storage::remove_all` is removed; use `Storage::delete(path, Some(DeleteOptions { recursive: Some(true), ..Default::default() }))`. `Storage::{delete, stat, copy, presign_read}` now take an explicit trailing `Option<...>` options argument; pass `None` for the previous behavior, or use the re-exported `opendal::Operator` directly. `Storage::delete_many(paths)` is new.
-- **Recursive delete limits**: do not use `delete(path, { recursive: true, ifMatch })` or a version as a guard for children. Simulated recursion checks conditions per matched item and can partially delete; native recursive backends such as WebDAV can send one conditional DELETE for the collection, so a matching collection ETag does not prevent deletion of modified children. Use trailing `/`, and delete individual objects with conditions when each child needs protection.
+- **TSX**: `removeAll(path)` is removed; use `delete(path, { recursive: true })`. Existing `delete(path)`, `stat(path)`, `copy(from, to)`, and `presignRead(path, expiresSecs)` calls keep working; the new options argument is optional. `deleteMany(paths)`, conditional options, presign response overrides, `signal` cancellation, listing metadata, expanded `Stat`/`WriteOptions` fields, and multipart tuning are new in 0.0.3.
+- **Rust**: `Storage::remove_all` is removed; use `Storage::delete(path, Some(DeleteOptions { recursive: Some(true), ..Default::default() }))`. `Storage::{delete, stat, copy, presign_read}` now take an explicit trailing `Option<...>` options argument; pass `None` for the previous behavior, or use the re-exported `opendal::Operator` directly. `Storage::delete_many(paths)` is new. Expanded `Entry`/`Stat`/`WriteOptions` fields require updating struct literals and exhaustive patterns (`..` / `..Default::default()`).
+- **Recursive delete limits**: do not use `delete(path, { recursive: true, ifMatch })` or a version as a guard for children. Simulated recursion checks conditions per matched item and can partially delete; native recursive backends such as WebDAV can send one conditional DELETE for the collection, so a matching collection ETag does not prevent deletion of modified children. WebDAV collection DELETE is always `Depth: infinity`, so even non-recursive collection paths and `deleteMany` collection entries remove members. Use trailing `/`, and delete individual objects with conditions when each child needs protection.
+- **Errors**: `ConditionNotMatch` now uses `ERR_CONDITION_NOT_MATCH`; `EAGAIN` means rate limiting. `kind` and `temporary` are independent OpenDAL fields; `temporary` can be true for `ConditionNotMatch` on services such as TOS. Re-evaluate state instead of retrying a failed precondition unchanged; see [Error codes](#error-codes).
 
 ## License
 

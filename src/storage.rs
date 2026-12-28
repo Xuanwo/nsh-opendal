@@ -81,10 +81,22 @@ pub struct WriteOptions {
     pub cache_control: Option<String>,
     /// Content-Disposition header value.
     pub content_disposition: Option<String>,
+    /// Content-Encoding header value (for example `"gzip"`).
+    pub content_encoding: Option<String>,
+    /// Content-Language header value (for example `"en"`).
+    pub content_language: Option<String>,
+    /// Custom user metadata entries. Requires backend support for
+    /// `write_with_user_metadata`; unsupported backends reject with `ENOTSUP`.
+    pub user_metadata: Option<BTreeMap<String, String>>,
     /// Write only when the target object does not already exist.
     pub if_not_exists: Option<bool>,
     /// Optional ETag to pass as `If-Match`.
     pub if_match: Option<String>,
+    /// Multipart part size in bytes. Must be a positive integer.
+    pub chunk: Option<u64>,
+    /// Maximum concurrent in-flight multipart uploads. Must be a positive
+    /// integer.
+    pub concurrent: Option<u64>,
 }
 
 /// Options for `Storage.list` and `Storage.openLister`.
@@ -110,6 +122,9 @@ pub struct ListOptions {
 /// one conditional DELETE for the collection/prefix (for example WebDAV),
 /// where a matching collection ETag does not protect modified children.
 /// Delete individual objects with conditions when each child must be checked.
+/// On WebDAV, DELETE on a collection is always `Depth: infinity`, so even
+/// non-recursive `delete("dir/")` and collection paths in `deleteMany` remove
+/// the collection's members.
 #[derive(Debug, Clone, Default, PartialEq, JsObject)]
 #[prop(exact)]
 pub struct DeleteOptions {
@@ -207,9 +222,27 @@ pub struct Stat {
     /// Object version identifier, if known.
     #[prop(skip_none)]
     pub version: Option<String>,
+    /// Cache-Control header value, if known.
+    #[prop(skip_none)]
+    pub cache_control: Option<String>,
+    /// Content-Disposition header value, if known.
+    #[prop(skip_none)]
+    pub content_disposition: Option<String>,
+    /// Content-Encoding header value, if known.
+    #[prop(skip_none)]
+    pub content_encoding: Option<String>,
+    /// Content-Language header value, if known.
+    #[prop(skip_none)]
+    pub content_language: Option<String>,
+    /// Content-MD5 value reported by the backend, if known.
+    #[prop(skip_none)]
+    pub content_md5: Option<String>,
+    /// Custom user metadata entries reported by the backend, if known.
+    #[prop(skip_none)]
+    pub user_metadata: Option<BTreeMap<String, String>>,
 }
 
-/// A single entry returned by `Storage.list`.
+/// A single entry returned by `Storage.list` and `Storage.openLister`.
 #[derive(Debug, Clone, PartialEq, JsObject)]
 pub struct Entry {
     /// Full path relative to the operator root.
@@ -224,6 +257,13 @@ pub struct Entry {
     pub is_dir: bool,
     /// Content length in bytes when provided by listing metadata.
     pub content_length: u64,
+    /// Last modification timestamp in milliseconds since the Unix epoch, when
+    /// provided by listing metadata.
+    #[prop(skip_none)]
+    pub last_modified_ms: Option<f64>,
+    /// Entity tag from listing metadata, if known.
+    #[prop(skip_none)]
+    pub etag: Option<String>,
 }
 
 /// A presigned HTTP request returned by `Storage.presignRead` or
@@ -357,8 +397,9 @@ impl Storage {
     ) -> Result<Later<()>, JsError> {
         let op = self.op.clone();
         let opts = options.unwrap_or_default();
+        let tuning = WriteTuning::from_options(&opts, "write")?;
         Ok(Later::new(async move {
-            write_with_options(&op, &path, data, &opts).await
+            write_with_options(&op, &path, data, &opts, tuning).await
         }))
     }
 
@@ -446,6 +487,8 @@ impl Storage {
     /// conditions are not a portable guard for descendants: simulated
     /// recursion checks each matched item, while native recursive backends
     /// (such as WebDAV) can apply one conditional DELETE to the collection.
+    /// On WebDAV, deleting a collection path removes its members regardless of
+    /// `recursive`.
     pub fn delete(
         &self,
         path: String,
@@ -477,7 +520,8 @@ impl Storage {
     /// uses backend batch deletion where supported. Paths carry no per-item
     /// options or conditions, and deletion is not atomic: an error can leave
     /// earlier paths deleted, or a backend batch partially applied, with no
-    /// rollback.
+    /// rollback. On WebDAV, a collection path deletes its members even though
+    /// `deleteMany` has no recursive option.
     pub fn delete_many(&self, paths: Vec<String>) -> Result<Later<()>, JsError> {
         let op = self.op.clone();
         Ok(Later::new(async move {
@@ -665,8 +709,9 @@ impl Storage {
     ) -> Result<Later<StorageWriter>, JsError> {
         let op = self.op.clone();
         let opts = options.unwrap_or_default();
+        let tuning = WriteTuning::from_options(&opts, "openWriter")?;
         Ok(Later::new(async move {
-            open_writer_inner(&op, path, opts).await
+            open_writer_inner(&op, path, opts, tuning).await
         }))
     }
 }
@@ -1131,6 +1176,7 @@ async fn open_writer_inner(
     op: &Operator,
     path: String,
     opts: WriteOptions,
+    tuning: WriteTuning,
 ) -> Result<StorageWriter, JsError> {
     let runtime = tokio::runtime::Handle::try_current().ok();
     let mut req = op.writer_with(&path);
@@ -1143,11 +1189,26 @@ async fn open_writer_inner(
     if let Some(ref cd) = opts.content_disposition {
         req = req.content_disposition(cd);
     }
+    if let Some(ref ce) = opts.content_encoding {
+        req = req.content_encoding(ce);
+    }
+    if let Some(ref cl) = opts.content_language {
+        req = req.content_language(cl);
+    }
+    if let Some(ref metadata) = opts.user_metadata {
+        req = req.user_metadata(metadata.clone());
+    }
     if opts.if_not_exists.unwrap_or(false) {
         req = req.if_not_exists(true);
     }
     if let Some(ref etag) = opts.if_match {
         req = req.if_match(etag);
+    }
+    if let Some(chunk) = tuning.chunk {
+        req = req.chunk(chunk);
+    }
+    if let Some(concurrent) = tuning.concurrent {
+        req = req.concurrent(concurrent);
     }
     let writer = req
         .await
@@ -1276,6 +1337,7 @@ async fn write_with_options(
     path: &str,
     data: Vec<u8>,
     opts: &WriteOptions,
+    tuning: WriteTuning,
 ) -> Result<(), JsError> {
     let mut req = op.write_with(path, data);
     if let Some(ref ct) = opts.content_type {
@@ -1287,15 +1349,67 @@ async fn write_with_options(
     if let Some(ref cd) = opts.content_disposition {
         req = req.content_disposition(cd);
     }
+    if let Some(ref ce) = opts.content_encoding {
+        req = req.content_encoding(ce);
+    }
+    if let Some(ref cl) = opts.content_language {
+        req = req.content_language(cl);
+    }
+    if let Some(ref metadata) = opts.user_metadata {
+        req = req.user_metadata(metadata.clone());
+    }
     if opts.if_not_exists.unwrap_or(false) {
         req = req.if_not_exists(true);
     }
     if let Some(ref etag) = opts.if_match {
         req = req.if_match(etag);
     }
+    if let Some(chunk) = tuning.chunk {
+        req = req.chunk(chunk);
+    }
+    if let Some(concurrent) = tuning.concurrent {
+        req = req.concurrent(concurrent);
+    }
     req.await
         .map(|_| ())
         .map_err(|err| error::from_opendal(err, "write", Some(path)))
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct WriteTuning {
+    chunk: Option<usize>,
+    concurrent: Option<usize>,
+}
+
+impl WriteTuning {
+    fn from_options(opts: &WriteOptions, syscall: &'static str) -> Result<Self, JsError> {
+        Ok(Self {
+            chunk: positive_usize(opts.chunk, syscall, "chunk")?,
+            concurrent: positive_usize(opts.concurrent, syscall, "concurrent")?,
+        })
+    }
+}
+
+fn positive_usize(
+    value: Option<u64>,
+    syscall: &'static str,
+    field: &str,
+) -> Result<Option<usize>, JsError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value == 0 {
+        return Err(
+            JsError::Range(format!("{syscall}: `{field}` must be a positive integer"))
+                .with_code("ERR_OUT_OF_RANGE"),
+        );
+    }
+    usize::try_from(value).map(Some).map_err(|_| {
+        JsError::Range(format!(
+            "{syscall}: `{field}` is too large for this platform"
+        ))
+        .with_code("ERR_OUT_OF_RANGE")
+    })
 }
 
 async fn list_entries(
@@ -1339,7 +1453,14 @@ fn entry_from_opendal(entry: &opendal::Entry) -> Entry {
         is_file: meta.is_file(),
         is_dir: meta.is_dir(),
         content_length: meta.content_length(),
+        last_modified_ms: last_modified_ms(meta),
+        etag: meta.etag().map(str::to_owned),
     }
+}
+
+fn last_modified_ms(meta: &opendal::Metadata) -> Option<f64> {
+    meta.last_modified()
+        .map(|ts| ts.into_inner().as_millisecond() as f64)
 }
 
 fn mode_str(mode: EntryMode) -> &'static str {
@@ -1358,10 +1479,19 @@ fn stat_from_meta(meta: &opendal::Metadata) -> Stat {
         content_length: meta.content_length(),
         content_type: meta.content_type().map(str::to_owned),
         etag: meta.etag().map(str::to_owned),
-        last_modified_ms: meta
-            .last_modified()
-            .map(|ts| ts.into_inner().as_millisecond() as f64),
+        last_modified_ms: last_modified_ms(meta),
         version: meta.version().map(str::to_owned),
+        cache_control: meta.cache_control().map(str::to_owned),
+        content_disposition: meta.content_disposition().map(str::to_owned),
+        content_encoding: meta.content_encoding().map(str::to_owned),
+        content_language: meta.content_language().map(str::to_owned),
+        content_md5: meta.content_md5().map(str::to_owned),
+        user_metadata: meta.user_metadata().map(|metadata| {
+            metadata
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                .collect()
+        }),
     }
 }
 
@@ -1494,9 +1624,14 @@ mod tests {
     #[tokio::test]
     async fn writer_allows_abort_after_failed_close() {
         let op = mem_op();
-        let writer = open_writer_inner(&op, "upload.bin".into(), WriteOptions::default())
-            .await
-            .unwrap();
+        let writer = open_writer_inner(
+            &op,
+            "upload.bin".into(),
+            WriteOptions::default(),
+            WriteTuning::default(),
+        )
+        .await
+        .unwrap();
         writer.state.write(b"partial".to_vec()).await.unwrap();
 
         {
@@ -1508,5 +1643,146 @@ mod tests {
 
         writer.state.abort().await.unwrap();
         assert!(writer.state.inner.lock().await.writer.is_none());
+    }
+
+    #[test]
+    fn write_tuning_validates_positive_integers_before_usize_conversion() {
+        let err = WriteTuning::from_options(
+            &WriteOptions {
+                chunk: Some(0),
+                ..Default::default()
+            },
+            "write",
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), Some("ERR_OUT_OF_RANGE"));
+        assert!(err.message().contains("chunk"));
+
+        let err = WriteTuning::from_options(
+            &WriteOptions {
+                concurrent: Some(0),
+                ..Default::default()
+            },
+            "openWriter",
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), Some("ERR_OUT_OF_RANGE"));
+        assert!(err.message().contains("concurrent"));
+        assert!(err.message().contains("openWriter"));
+
+        let tuning = WriteTuning::from_options(
+            &WriteOptions {
+                chunk: Some(1),
+                concurrent: Some(usize::MAX as u64),
+                ..Default::default()
+            },
+            "write",
+        )
+        .unwrap();
+        assert_eq!(tuning.chunk, Some(1));
+        assert_eq!(tuning.concurrent, Some(usize::MAX));
+
+        #[cfg(target_pointer_width = "32")]
+        {
+            let err = WriteTuning::from_options(
+                &WriteOptions {
+                    chunk: Some(u64::from(u32::MAX) + 1),
+                    ..Default::default()
+                },
+                "write",
+            )
+            .unwrap_err();
+            assert_eq!(err.code(), Some("ERR_OUT_OF_RANGE"));
+        }
+    }
+
+    #[test]
+    fn stat_from_meta_exposes_http_and_user_metadata() {
+        let mut builder = opendal::MetadataBuilder::file(42);
+        builder
+            .content_type("text/plain")
+            .cache_control("max-age=60")
+            .content_disposition("attachment; filename=\"a.txt\"")
+            .content_encoding("gzip")
+            .content_language("en, fr")
+            .content_md5("md5-value")
+            .etag("\"etag\"")
+            .last_modified(opendal::raw::Timestamp::from_millisecond(1_700_000_000_123).unwrap())
+            .user_metadata([("owner".to_string(), "opendal".to_string())]);
+        let stat = stat_from_meta(&builder.build());
+
+        assert_eq!(stat.content_type.as_deref(), Some("text/plain"));
+        assert_eq!(stat.cache_control.as_deref(), Some("max-age=60"));
+        assert_eq!(
+            stat.content_disposition.as_deref(),
+            Some("attachment; filename=\"a.txt\"")
+        );
+        assert_eq!(stat.content_encoding.as_deref(), Some("gzip"));
+        assert_eq!(stat.content_language.as_deref(), Some("en, fr"));
+        assert_eq!(stat.content_md5.as_deref(), Some("md5-value"));
+        assert_eq!(stat.etag.as_deref(), Some("\"etag\""));
+        assert_eq!(stat.last_modified_ms, Some(1_700_000_000_123.0));
+        assert_eq!(
+            stat.user_metadata,
+            Some(BTreeMap::from([(
+                "owner".to_string(),
+                "opendal".to_string()
+            )]))
+        );
+    }
+
+    #[tokio::test]
+    async fn write_and_writer_forward_http_metadata_and_multipart_tuning() {
+        let op = mem_op();
+        let opts = WriteOptions {
+            content_type: Some("text/plain".into()),
+            cache_control: Some("max-age=60".into()),
+            content_disposition: Some("attachment".into()),
+            content_encoding: Some("gzip".into()),
+            content_language: Some("en".into()),
+            user_metadata: Some(BTreeMap::from([(
+                "owner".to_string(),
+                "opendal".to_string(),
+            )])),
+            chunk: Some(4),
+            concurrent: Some(2),
+            ..Default::default()
+        };
+
+        let tuning = WriteTuning::from_options(&opts, "write").unwrap();
+        write_with_options(&op, "written.txt", b"hello".to_vec(), &opts, tuning)
+            .await
+            .unwrap();
+        let written = op.stat("written.txt").await.unwrap();
+        assert_eq!(written.content_type(), Some("text/plain"));
+        assert_eq!(written.cache_control(), Some("max-age=60"));
+        assert_eq!(written.content_disposition(), Some("attachment"));
+        assert_eq!(written.content_encoding(), Some("gzip"));
+        assert_eq!(written.content_language(), Some("en"));
+        assert_eq!(
+            written
+                .user_metadata()
+                .and_then(|metadata| metadata.get("owner")),
+            Some("opendal")
+        );
+
+        let tuning = WriteTuning::from_options(&opts, "openWriter").unwrap();
+        let writer = open_writer_inner(&op, "streamed.txt".into(), opts, tuning)
+            .await
+            .unwrap();
+        writer.state.write(b"hello".to_vec()).await.unwrap();
+        writer.state.close().await.unwrap();
+        let streamed = op.stat("streamed.txt").await.unwrap();
+        assert_eq!(streamed.content_type(), Some("text/plain"));
+        assert_eq!(streamed.cache_control(), Some("max-age=60"));
+        assert_eq!(streamed.content_disposition(), Some("attachment"));
+        assert_eq!(streamed.content_encoding(), Some("gzip"));
+        assert_eq!(streamed.content_language(), Some("en"));
+        assert_eq!(
+            streamed
+                .user_metadata()
+                .and_then(|metadata| metadata.get("owner")),
+            Some("opendal")
+        );
     }
 }
