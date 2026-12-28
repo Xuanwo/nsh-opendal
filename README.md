@@ -23,7 +23,7 @@ Or from GitHub:
 nsh add github:native-shell/nsh-opendal --features s3
 ```
 
-The published 0.0.2 release does not include `openLister` / `StorageLister`, listing entry metadata, or the expanded `Stat`/`WriteOptions` fields and multipart tuning documented below; those require `nsh-opendal` 0.0.3+ or a source checkout containing them. To install from a local source checkout:
+The published 0.0.2 release does not include `openLister` / `StorageLister`, listing entry metadata, the expanded `Stat`/`WriteOptions` fields and multipart tuning, operation options, `deleteMany`, presign response overrides, or cooperative cancellation documented below; those require `nsh-opendal` 0.0.3+ or a source checkout containing them. To install from a local source checkout:
 
 ```sh
 nsh add --path ../nsh-opendal --features s3
@@ -174,6 +174,48 @@ const meta = await store.stat("archive.tar");
 
 `chunk` and `concurrent` accept whole JS numbers that fit `u64`, then convert to platform `usize`: `0` rejects with `ERR_OUT_OF_RANGE`; negative, fractional, non-finite, or out-of-`u64` numbers fail JS argument conversion with `TypeError` (no error `code`); and a whole number that fits `u64` but exceeds `usize::MAX` on a 32-bit target rejects with `ERR_OUT_OF_RANGE` before OpenDAL is called. On 64-bit targets every `u64` value fits `usize`. Supplying `userMetadata` (including an empty object) requires backend support for OpenDAL's `write_with_user_metadata`; unsupported backends reject with `ENOTSUP`. Optional metadata fields the backend does not report are omitted from the returned objects.
 
+### Delete objects and prefixes
+
+Use `deleteMany(paths)` to remove several keys through OpenDAL's `delete_iter` (which uses backend batch deletion where supported). Paths carry no per-item options or conditions, and deletion is not atomic: an error can leave earlier paths deleted (or part of a backend batch applied) with no rollback. `delete(path, options)` forwards `recursive`, `version`, and `ifMatch` to OpenDAL's `delete_with`; options the backend does not support reject with `ENOTSUP`. The older `removeAll(path)` method is removed; use `delete(path, { recursive: true })` for recursive deletion.
+
+Use a trailing `/` when deleting a directory prefix. Without it, prefix-based services such as `memory` also match sibling prefixes (`delete("a", { recursive: true })` also removes `ab/...`). Recursive deletion is not transactional, and conditions with `recursive` are not a portable guard for descendants: OpenDAL's simulated recursion forwards conditions to each matched item (a later failure leaves earlier deletions applied), while a backend with native recursive delete can issue one conditional DELETE on the collection. For example, WebDAV applies the collection's `If-Match` to a single collection DELETE, so a matching collection ETag does not protect modified children. On WebDAV, DELETE on a collection is always `Depth: infinity`, so a non-recursive `delete("dir/")` and collection paths passed to `deleteMany` also remove the collection's members. Delete individual objects with conditions when child-level checks are required.
+
+```tsx
+await store.deleteMany(["tmp/a.txt", "tmp/b.txt"]);
+await store.delete("reports/2025/", { recursive: true });
+await store.delete("lock.json", { ifMatch: etag });
+```
+
+`deleteMany` and `delete(path, options)` require `nsh-opendal` 0.0.3+ or a source checkout containing them; published 0.0.2 only has single-path `delete(path)` and `removeAll(path)` (removed in 0.0.3).
+
+### Copy, conditional stat, and cooperative cancellation
+
+`copy(from, to, options)` and `stat(path, options)` accept OpenDAL's conditional options (`ifNotExists`, `ifMatch`, and `ifNoneMatch` on copy; `version`, `ifMatch`, and `ifNoneMatch` on stat) plus an optional JavaScript `AbortSignal` as `signal`. Conditions the backend does not support reject with `ENOTSUP` instead of being silently ignored.
+
+```tsx
+const controller = new AbortController();
+try {
+  await store.copy("uploads/draft.bin", "uploads/final.bin", {
+    ifNotExists: true,
+    signal: controller.signal,
+  });
+  const st = await store.stat("uploads/final.bin", {
+    ifMatch: etag,
+    signal: controller.signal,
+  });
+} catch (err) {
+  if (err.code === "ABORT_ERR") {
+    // err.name is "AbortError"; pending async work was dropped.
+  }
+}
+```
+
+Aborting rejects with `code: "ABORT_ERR"` and `name: "AbortError"` and drops the pending Rust future. Cancellation is checked before work on every poll, so work blocked when the abort arrives does not advance afterward. A pre-aborted signal rejects before starting work; listeners are detached after normal completion, error, or abort (including when a custom `addEventListener` registers the listener and then throws); and one signal can be shared by concurrent operations. A malformed signal (for example a broken `removeEventListener`/`bind`) rejects before subscribing or starting work.
+
+Cancellation is cooperative and limited by work already started. A blocking `fs` copy may finish creating or writing the destination after `ABORT_ERR`; a remote request, multipart copy, or multipart upload already accepted by a service may continue or leave remote multipart state, because dropping the future does not issue an abort or roll back. `openWriter` multipart uploads use `StorageWriter.abort()`, not `AbortSignal`, and `stat` only stops waiting.
+
+`CopyOptions`, `StatOptions`, and `signal` require `nsh-opendal` 0.0.3+ or a source checkout; published 0.0.2 has only plain `copy(from, to)` and `stat(path)`.
+
 ### Display private images in `<Image>`
 
 Use `presignRead` when the backend supports presigning (S3, R2, OSS, GCS, Azblob), or fall back to reading bytes into a Blob URL (for WebDAV, Dropbox, GitHub, etc.):
@@ -188,6 +230,18 @@ if (store.capabilities().presignRead) {
   // <Image src={url} /> — call URL.revokeObjectURL(url) on cleanup
 }
 ```
+
+Pass response header overrides as the optional third argument:
+
+```tsx
+const { url } = await store.presignRead("reports/q4.pdf", 300, {
+  overrideContentType: "application/pdf",
+  overrideContentDisposition: 'attachment; filename="q4.pdf"',
+  overrideCacheControl: "private, max-age=300",
+});
+```
+
+OpenDAL forwards overrides to the signing backend, and support varies by service: S3, R2, and GCS support all three; OSS applies content disposition and cache control; Azblob applies content disposition only; HTTP ignores them. Azblob user-delegation credentials reject `overrideContentDisposition` with `ENOTSUP` in OpenDAL 0.60 because delegation signing accepts no query options. `PresignReadOptions` requires `nsh-opendal` 0.0.3+ or a source checkout; published 0.0.2 accepts only `presignRead(path, expiresSecs)`.
 
 ### Keep credentials and layers in Rust (`OpenDAL.named`)
 
@@ -303,18 +357,19 @@ OpenDAL failures reject with an `Error` carrying Node/NSH-style `code`, `kind`, 
 
 - `code`: stable Node/NSH-style code from the table below; branch on it independently of `kind` (`code` is the NSH/Node-style classification, while `kind` is OpenDAL's raw `ErrorKind`).
 - `kind`: the OpenDAL `ErrorKind` name (for example `"NotFound"`, `"ConditionNotMatch"`, or `"RateLimited"`).
-- `temporary`: the boolean from `opendal::Error::is_temporary()`. OpenDAL marks an error temporary when a layer that retains state can safely replay the same operation method; it does not mean an arbitrary JS call or broader workflow is safe to retry. Permanent and persistent errors are `false`.
+- `temporary`: the boolean from `opendal::Error::is_temporary()`, independent of `code` and `kind`. OpenDAL marks an error temporary when a layer that retains state can safely replay the same operation method; it does not mean an arbitrary JS call or broader workflow is safe to retry. Permanent and persistent errors are `false`. A service may mark the same kind temporary in some responses (for example, OpenDAL's TOS service can mark a 409 `ConditionNotMatch` temporary), so do not infer `temporary` from `kind` or `code`.
 - `syscall`: the operation that failed (`"read"`, `"write"`, `"open"`, ...).
 - `path`: the requested path when the operation has one.
 
-`ConditionNotMatch` rejects with `code: "ERR_CONDITION_NOT_MATCH"` (`kind: "ConditionNotMatch"`, `temporary: false`): a caller-supplied precondition (`ifNotExists`, `ifMatch`, ...) failed, so fail and re-evaluate the current state (for example, re-stat and refresh the ETag or version) instead of retrying the same call unchanged. `RateLimited` retains `code: "EAGAIN"`; treat `temporary` only as a hint about OpenDAL's retry classification, and retry only when the application can safely replay the call with fresh state:
+`ConditionNotMatch` rejects with `code: "ERR_CONDITION_NOT_MATCH"` (`kind: "ConditionNotMatch"`): a caller-supplied precondition (`ifNotExists`, `ifMatch`, ...) failed, so fail and re-evaluate the current state (for example, re-stat and refresh the ETag or version) instead of retrying the same call unchanged. `temporary` is independent of `code` and `kind`: some services can mark a `ConditionNotMatch` temporary, but it remains only a hint about OpenDAL's retry classification; retry only when the application can safely replay the call with fresh state. `RateLimited` retains `code: "EAGAIN"`:
 
 ```tsx
 try {
   await store.writeText("state.json", data, { ifNotExists: true });
 } catch (err) {
   if (err.code === "ERR_CONDITION_NOT_MATCH") {
-    // Failed precondition (kind: "ConditionNotMatch", temporary: false).
+    // Failed precondition (kind: "ConditionNotMatch"). temporary is separate
+    // (some services can mark a 409 condition mismatch temporary).
     // Do not retry this write unchanged; fail, or re-evaluate current state.
   } else if (err.code === "EAGAIN" && err.temporary) {
     // Rate limited (kind: "RateLimited"). Retry with backoff only if the
@@ -354,7 +409,15 @@ This repository ships an agent skill in [`skills/nsh-opendal/`](skills/nsh-opend
 - **Platforms and Web target.** Native desktop (macOS, Windows, Linux) and mobile (iOS, Android) targets are supported. HTTP-backed services use native `reqwest` + Tokio; if your app also packages for `--target web`, scope `nsh-opendal` to native `"targets"` in `nsh.json` with a web alias shim.
 - **Range reads.** An explicit `length` in `read` / `readText` / `openReader` returns up to `length` bytes and stops cleanly at EOF rather than failing on shorter objects; `length: 0` returns empty bytes.
 - **Streaming lifecycle.** `StorageReader.next()` and `StorageLister.next()` reject overlapping calls immediately with a `TypeError`. `StorageLister.close()` waits for any pending `next()` to finish and does not cancel an in-flight request; `next()` resolves `null` at EOF or after `close()`. On `StorageWriter`, a failed or cancelled `close()` keeps the writer available for `abort()` while blocking further writes and closes until `abort()` succeeds; dropping an unclosed writer starts a best-effort background `abort()` when opened on a Tokio runtime.
+- **Simulated capabilities (`auto-simulate`).** The crate enables OpenDAL's standard simulation layer. Recursive delete is derived from native list + delete on services supporting both. On services without native directory stat, an unconditional `stat("dir/")` (path ending in `/`) and `exists("dir/")` are derived via a one-entry listing, so they may issue an extra listing request and report a non-empty prefix as a directory; conditional/versioned stat is not simulated and follows service capability. Use a trailing `/` for directory paths.
 - **Feature compatibility with NSH JS crypto.** `s3`, `r2`, and `oss` enable only `reqsign`'s default HMAC signer so they resolve cleanly alongside `nsh-engine`'s default `js` feature. `gcs`, `gdrive`, and `azblob` enable `opendal/reqsign-rustcrypto`, which currently requires `rsa 0.10.0` (conflicting with `nsh-js`'s `crypto` feature on `rsa 0.10.0-rc.19`).
+
+## Migrating from 0.0.2
+
+- **TSX**: `removeAll(path)` is removed; use `delete(path, { recursive: true })`. Existing `delete(path)`, `stat(path)`, `copy(from, to)`, and `presignRead(path, expiresSecs)` calls keep working; the new options argument is optional. `deleteMany(paths)`, conditional options, presign response overrides, `signal` cancellation, listing metadata, expanded `Stat`/`WriteOptions` fields, and multipart tuning are new in 0.0.3.
+- **Rust**: `Storage::remove_all` is removed; use `Storage::delete(path, Some(DeleteOptions { recursive: Some(true), ..Default::default() }))`. `Storage::{delete, stat, copy, presign_read}` now take an explicit trailing `Option<...>` options argument; pass `None` for the previous behavior, or use the re-exported `opendal::Operator` directly. `Storage::delete_many(paths)` is new. Expanded `Entry`/`Stat`/`WriteOptions` fields require updating struct literals and exhaustive patterns (`..` / `..Default::default()`).
+- **Recursive delete limits**: do not use `delete(path, { recursive: true, ifMatch })` or a version as a guard for children. Simulated recursion checks conditions per matched item and can partially delete; native recursive backends such as WebDAV can send one conditional DELETE for the collection, so a matching collection ETag does not prevent deletion of modified children. WebDAV collection DELETE is always `Depth: infinity`, so even non-recursive collection paths and `deleteMany` collection entries remove members. Use trailing `/`, and delete individual objects with conditions when each child needs protection.
+- **Errors**: `ConditionNotMatch` now uses `ERR_CONDITION_NOT_MATCH`; `EAGAIN` means rate limiting. `kind` and `temporary` are independent OpenDAL fields; `temporary` can be true for `ConditionNotMatch` on services such as TOS. Re-evaluate state instead of retrying a failed precondition unchanged; see [Error codes](#error-codes).
 
 ## License
 

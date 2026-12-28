@@ -23,6 +23,7 @@
 
 mod error;
 mod service;
+mod signal;
 mod storage;
 #[cfg(feature = "updater")]
 pub mod updater;
@@ -35,8 +36,9 @@ pub use service::{
     unregister_named,
 };
 pub use storage::{
-    Entry, ListOptions, OpenDAL, PresignedRequest, ReadOptions, Stat, Storage, StorageCapabilities,
-    StorageLister, StorageReader, StorageWriter, WriteOptions,
+    CopyOptions, DeleteOptions, Entry, ListOptions, OpenDAL, PresignReadOptions, PresignedRequest,
+    ReadOptions, Stat, StatOptions, Storage, StorageCapabilities, StorageLister, StorageReader,
+    StorageWriter, WriteOptions,
 };
 
 /// Registers `nsh-opendal`'s module and classes for TSX apps.

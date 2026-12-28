@@ -40,7 +40,10 @@ fs = ["opendal/services-fs"]
 
 [dependencies]
 nsh-core = "0.11"
-opendal = { version = "0.60", default-features = false }
+# Use OpenDAL's standard simulation layer for capabilities derived from
+# primitives (for example recursive delete on list+delete services). Disable
+# the other facade defaults so transports, executors, and services stay opt-in.
+opendal = { version = "0.60", default-features = false, features = ["auto-simulate"] }
 # S3, R2, and OSS only need reqsign's HMAC signer. Enable that provider
 # directly so these features do not pull reqsign's full RustCrypto RSA/p256
 # bundle, which conflicts with QuickJS's rsa/sha2 requirement.

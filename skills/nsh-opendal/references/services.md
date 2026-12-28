@@ -22,6 +22,41 @@ Only services whose Cargo feature is enabled in `nsh.json` or `Cargo.toml` are a
 | `github` | `github` | no | no | GitHub repository contents. |
 | `fs` | `fs` | no | no | Local filesystem. |
 
+## Option and capability notes
+
+Unsupported conditional, version, or recursive delete/copy/stat options reject with `ENOTSUP`; OpenDAL never silently drops them. The crate enables OpenDAL's standard simulation layer for capabilities derived from primitives (for example recursive delete on services with native list and delete), so simulated behavior only appears when the underlying service has the required operations and conditional options still follow the backend's real capabilities.
+
+Presign response overrides are forwarded to OpenDAL's `presign_read_with`, and each signing service applies only the query parameters it implements in OpenDAL 0.60:
+
+| Scheme | `overrideContentType` | `overrideContentDisposition` | `overrideCacheControl` |
+|---|---|---|---|
+| `s3`, `r2` | yes | yes | yes |
+| `gcs` | yes | yes | yes |
+| `oss` | no | yes | yes |
+| `azblob` | no | yes¹ | no |
+| `http` (unauthenticated) | no | no | no |
+
+¹ Azblob user-delegation credentials reject `overrideContentDisposition` with `ENOTSUP` in OpenDAL 0.60 because delegation signing accepts no query options.
+
+Conditional options exposed by this binding in the same OpenDAL 0.60 release vary by service:
+
+| Scheme | Delete options | Copy options | Stat options |
+|---|---|---|---|
+| `memory` | `recursive` | none (`copy` unsupported) | none |
+| `fs` | `recursive` | plain copy only (no conditions) | none |
+| `s3`, `r2` | `version` (not S3 Express), `ifMatch` | `ifNotExists`, `ifMatch` | `version` (not S3 Express), `ifMatch`, `ifNoneMatch` |
+| `gcs` | `version` | version conditions only (`ifNotExists`/`ifMatch`/`ifNoneMatch` reject) | `version`, `ifMatch`, `ifNoneMatch` |
+| `oss` | `version` | plain copy only (no conditions) | `version`, `ifMatch`, `ifNoneMatch` |
+| `azblob` | `ifMatch` | `ifNotExists`, `ifMatch`, `ifNoneMatch` | `ifMatch`, `ifNoneMatch` |
+
+Recursive delete (`delete(path, { recursive: true })`) is native on `memory`, `fs`, `webdav`, and `gdrive`; the crate's standard OpenDAL simulation layer also derives it from native recursive list plus delete on `s3`, `r2`, `gcs`, `oss`, and `azblob`. Other schemes may expose a different subset; treat `ENOTSUP` from a requested option as the backend capability answer, and use `deleteMany(paths)` for batch deletion where the backend supports it.
+
+Use a trailing `/` for recursive directory prefixes. Without it, prefix-based services such as `memory` also match sibling prefixes (`"a"` matches `"ab/"`). Recursive deletion is not transactional, and conditions with `recursive` are not a portable guard for descendants: when OpenDAL simulates recursion it forwards the same conditions to each matched item sequentially (so a later failure can leave earlier deletions applied); when the backend implements recursive delete natively, OpenDAL forwards the request directly to the service. For example, WebDAV advertises both `delete_with_recursive` and `delete_with_if_match`, and sends one conditional `DELETE` on the collection with the collection ETag, so a matching collection ETag does not protect modified children from deletion. On WebDAV, DELETE on a collection is always `Depth: infinity`, so non-recursive `delete("dir/")` and collection paths passed to `deleteMany` also remove the collection's members. Delete individual objects with conditions when each child must be checked. `deleteMany(paths)` accepts no per-item conditions or options and is not atomic: an error can leave earlier paths deleted or part of a backend batch applied, with no rollback.
+
+Because `auto-simulate` is enabled, backends without native directory stat (`!hints.dir_stat`) synthesize unconditional `stat("dir/")` via a one-entry listing, and `exists("dir/")` follows that result. A non-empty prefix can therefore report as a directory and incur an extra listing request; conditional/versioned stat is not simulated and is rejected with `ENOTSUP` when the backend lacks that capability.
+
+Cancellation via `copy`/`stat` `AbortSignal` is cooperative: dropping the pending future cannot stop already-started blocking `fs` copy work (which may finish writing the destination) or an accepted remote request/multipart copy/upload (which may complete or leave remote multipart state without abort/rollback). `StorageWriter` multipart uploads use `abort()`, and `stat` only stops waiting.
+
 ## Common service configs
 
 ### AWS S3 (`s3`)
