@@ -10,6 +10,14 @@ use nsh_core::{
 };
 use nsh_engine::{Bundle, EngineConfig};
 #[cfg(feature = "memory")]
+use nsh_opendal::opendal::raw::{
+    BoxedFuture, Layer, OpCompose, OpCopy, OpCreateDir, OpList, OpPresign, OpRead, OpRename,
+    OpRestore, OpStat, OpWrite, RpCreateDir, RpPresign, RpRename, RpRestore, RpStat, ServiceDyn,
+    ServiceInfo, Servicer, oio,
+};
+#[cfg(feature = "memory")]
+use nsh_opendal::opendal::{Capability, Hints, OperationContext};
+#[cfg(feature = "memory")]
 use nsh_opendal::{NamedOperators, opendal, register_named, unregister_named};
 use nsh_testing::Headless;
 
@@ -40,6 +48,143 @@ fn memory_operator_with(value: &str) -> opendal::Operator {
     rt.block_on(op.write("value.txt", value.to_owned()))
         .unwrap();
     op
+}
+
+/// Test layer that makes `read` and `list` fail with a temporary OpenDAL
+/// `RateLimited` error, so the JS binding test reaches the real error
+/// conversion path without network access.
+#[cfg(feature = "memory")]
+#[derive(Debug)]
+struct RateLimitedLayer;
+
+#[cfg(feature = "memory")]
+impl Layer for RateLimitedLayer {
+    fn apply_service(&self, srv: Servicer) -> Servicer {
+        std::sync::Arc::new(RateLimitedService { inner: srv })
+    }
+}
+
+#[cfg(feature = "memory")]
+#[derive(Debug)]
+struct RateLimitedService {
+    inner: Servicer,
+}
+
+#[cfg(feature = "memory")]
+impl ServiceDyn for RateLimitedService {
+    fn info_dyn(&self) -> ServiceInfo {
+        self.inner.info_dyn()
+    }
+
+    fn capability_dyn(&self) -> Capability {
+        self.inner.capability_dyn()
+    }
+
+    fn hints_dyn(&self) -> Hints {
+        self.inner.hints_dyn()
+    }
+
+    fn create_dir_dyn<'a>(
+        &'a self,
+        ctx: &'a OperationContext,
+        path: &'a str,
+        args: OpCreateDir,
+    ) -> BoxedFuture<'a, opendal::Result<RpCreateDir>> {
+        self.inner.create_dir_dyn(ctx, path, args)
+    }
+
+    fn stat_dyn<'a>(
+        &'a self,
+        ctx: &'a OperationContext,
+        path: &'a str,
+        args: OpStat,
+    ) -> BoxedFuture<'a, opendal::Result<RpStat>> {
+        self.inner.stat_dyn(ctx, path, args)
+    }
+
+    fn read_dyn<'a>(
+        &'a self,
+        _ctx: &'a OperationContext,
+        _path: &'a str,
+        _args: OpRead,
+    ) -> opendal::Result<oio::Reader> {
+        Err(
+            opendal::Error::new(opendal::ErrorKind::RateLimited, "simulated rate limit")
+                .set_temporary(),
+        )
+    }
+
+    fn write_dyn<'a>(
+        &'a self,
+        ctx: &'a OperationContext,
+        path: &'a str,
+        args: OpWrite,
+    ) -> opendal::Result<oio::Writer> {
+        self.inner.write_dyn(ctx, path, args)
+    }
+
+    fn delete_dyn<'a>(&'a self, ctx: &'a OperationContext) -> opendal::Result<oio::Deleter> {
+        self.inner.delete_dyn(ctx)
+    }
+
+    fn list_dyn<'a>(
+        &'a self,
+        _ctx: &'a OperationContext,
+        _path: &'a str,
+        _args: OpList,
+    ) -> opendal::Result<oio::Lister> {
+        Err(
+            opendal::Error::new(opendal::ErrorKind::RateLimited, "simulated rate limit")
+                .set_temporary(),
+        )
+    }
+
+    fn copy_dyn<'a>(
+        &'a self,
+        ctx: &'a OperationContext,
+        from: &'a str,
+        to: &'a str,
+        args: OpCopy,
+    ) -> opendal::Result<oio::Copier> {
+        self.inner.copy_dyn(ctx, from, to, args)
+    }
+
+    fn compose_dyn<'a>(
+        &'a self,
+        ctx: &'a OperationContext,
+        to: &'a str,
+        args: OpCompose,
+    ) -> opendal::Result<oio::Composer> {
+        self.inner.compose_dyn(ctx, to, args)
+    }
+
+    fn rename_dyn<'a>(
+        &'a self,
+        ctx: &'a OperationContext,
+        from: &'a str,
+        to: &'a str,
+        args: OpRename,
+    ) -> BoxedFuture<'a, opendal::Result<RpRename>> {
+        self.inner.rename_dyn(ctx, from, to, args)
+    }
+
+    fn restore_dyn<'a>(
+        &'a self,
+        ctx: &'a OperationContext,
+        path: &'a str,
+        args: OpRestore,
+    ) -> BoxedFuture<'a, opendal::Result<RpRestore>> {
+        self.inner.restore_dyn(ctx, path, args)
+    }
+
+    fn presign_dyn<'a>(
+        &'a self,
+        ctx: &'a OperationContext,
+        path: &'a str,
+        args: OpPresign,
+    ) -> BoxedFuture<'a, opendal::Result<RpPresign>> {
+        self.inner.presign_dyn(ctx, path, args)
+    }
 }
 
 #[cfg(feature = "memory")]
@@ -213,6 +358,102 @@ fn js_error_codes_and_named_operator() {
 
     app.wait_for("text:ok").unwrap();
     assert!(unregister_named("host-shared").is_some());
+}
+
+#[cfg(feature = "memory")]
+#[test]
+fn js_error_exposes_codes_kind_and_temporary() {
+    opendal::install_default();
+    let limited = opendal::Operator::via_iter("memory", std::iter::empty::<(String, String)>())
+        .unwrap()
+        .layer(RateLimitedLayer);
+    register_named("rate-limited", limited);
+
+    let mut app = start_js(
+        r#"
+        import { mount, signal, Text, View } from "nsh";
+        import { OpenDAL } from "nsh-opendal";
+
+        const status = signal("running");
+
+        (async () => {
+          try {
+            const check = (label, actual, expected) => {
+              if (actual !== expected) {
+                throw new Error(label + ": got " + JSON.stringify(actual) + ", want " + JSON.stringify(expected));
+              }
+            };
+
+            const store = OpenDAL.open("memory");
+            await store.writeText("guarded.txt", "first");
+            let conflict = null;
+            try {
+              await store.writeText("guarded.txt", "second", { ifNotExists: true });
+            } catch (err) {
+              conflict = err;
+            }
+            if (conflict === null) throw new Error("expected condition failure");
+            check("conflict name", conflict.name, "Error");
+            check("conflict code", conflict.code, "ERR_CONDITION_NOT_MATCH");
+            check("conflict kind", conflict.kind, "ConditionNotMatch");
+            check("conflict temporary", conflict.temporary, false);
+            check("conflict syscall", conflict.syscall, "write");
+            check("conflict path", conflict.path, "guarded.txt");
+
+            const limited = OpenDAL.named("rate-limited");
+            await limited.writeText("slow.txt", "payload");
+            let rateLimit = null;
+            try {
+              await limited.readText("slow.txt");
+            } catch (err) {
+              rateLimit = err;
+            }
+            if (rateLimit === null) throw new Error("expected rate limit failure");
+            check("rate limit name", rateLimit.name, "Error");
+            check("rate limit code", rateLimit.code, "EAGAIN");
+            check("rate limit kind", rateLimit.kind, "RateLimited");
+            check("rate limit temporary", rateLimit.temporary, true);
+            check("rate limit syscall", rateLimit.syscall, "read");
+            check("rate limit path", rateLimit.path, "slow.txt");
+
+            let listerError = null;
+            try {
+              await limited.openLister("logs/");
+            } catch (err) {
+              listerError = err;
+            }
+            if (listerError === null) throw new Error("expected lister rate limit failure");
+            check("lister code", listerError.code, "EAGAIN");
+            check("lister kind", listerError.kind, "RateLimited");
+            check("lister temporary", listerError.temporary, true);
+            check("lister syscall", listerError.syscall, "openLister");
+            check("lister path", listerError.path, "logs/");
+
+            let missing = null;
+            try {
+              await store.read("missing.txt");
+            } catch (err) {
+              missing = err;
+            }
+            if (missing === null) throw new Error("expected not found failure");
+            check("missing code", missing.code, "ENOENT");
+            check("missing kind", missing.kind, "NotFound");
+            check("missing temporary", missing.temporary, false);
+
+            store.dispose();
+            limited.dispose();
+            status.set("ok");
+          } catch (err) {
+            status.set("err:" + (err.code ?? "") + ":" + err.message);
+          }
+        })();
+
+        mount(() => View({ children: Text({ children: () => status() }) }));
+        "#,
+    );
+
+    app.wait_for("text:ok").unwrap();
+    assert!(unregister_named("rate-limited").is_some());
 }
 
 #[cfg(all(feature = "r2", feature = "memory"))]
