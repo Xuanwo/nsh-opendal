@@ -68,6 +68,18 @@ export interface Stat {
   lastModifiedMs?: number | null;
   /** Object version identifier, if known. */
   version?: string | null;
+  /** Cache-Control header value, if known. */
+  cacheControl?: string | null;
+  /** Content-Disposition header value, if known. */
+  contentDisposition?: string | null;
+  /** Content-Encoding header value, if known. */
+  contentEncoding?: string | null;
+  /** Content-Language header value, if known. */
+  contentLanguage?: string | null;
+  /** Content-MD5 value reported by the backend, if known. */
+  contentMd5?: string | null;
+  /** Custom user metadata entries reported by the backend, if known. */
+  userMetadata?: Record<string, string> | null;
 }
 
 /** Capabilities declared by a `Storage` operator. */
@@ -104,10 +116,20 @@ export interface WriteOptions {
   cacheControl?: string | null;
   /** Content-Disposition header value. */
   contentDisposition?: string | null;
+  /** Content-Encoding header value (for example `"gzip"`). */
+  contentEncoding?: string | null;
+  /** Content-Language header value (for example `"en"`). */
+  contentLanguage?: string | null;
+  /** Custom user metadata entries. Requires backend support for `write_with_user_metadata`; unsupported backends reject with `ENOTSUP`. */
+  userMetadata?: Record<string, string> | null;
   /** Write only when the target object does not already exist. */
   ifNotExists?: boolean | null;
   /** Optional ETag to pass as `If-Match`. */
   ifMatch?: string | null;
+  /** Multipart part size in bytes. Must be a positive integer. */
+  chunk?: number | null;
+  /** Maximum concurrent in-flight multipart uploads. Must be a positive integer. */
+  concurrent?: number | null;
 }
 
 /** Unified cloud and object storage powered by Apache OpenDAL. */

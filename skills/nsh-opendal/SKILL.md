@@ -30,6 +30,8 @@ In `nsh.json`, features are recorded under `"dependencies"`:
 }
 ```
 
+The `"version": "^0.0.2"` example is registry-only: it resolves the published 0.0.2 crate and cannot use source-only APIs documented below (expanded `Stat`/`WriteOptions` metadata and `chunk`/`concurrent`). For a source checkout, install alongside it with `nsh add --path ../nsh-opendal --features s3` (or `nsh add github:native-shell/nsh-opendal --features s3`); existing 0.0.2 consumers keep working unchanged.
+
 - **Targets**: HTTP-backed services use OpenDAL's native `reqwest` + Tokio runtime. For apps that also build `--target web`, either scope `nsh-opendal` to native targets in `nsh.json` (`"targets": ["macos", "windows", "linux", "ios", "android"]`) with a `"resolve": { "alias": { "nsh-opendal": "./src/storage-web.ts" } }` shim, or verify your chosen features on `wasm32-unknown-unknown`.
 - **JS crypto compatibility**: `s3`, `r2`, and `oss` use `reqsign`'s default HMAC signer and resolve cleanly with NSH's default `js` feature. `gcs`, `gdrive`, and `azblob` pull `opendal/reqsign-rustcrypto` (`rsa 0.10.0`), which currently conflicts with `nsh-js`'s `crypto` feature (`rsa 0.10.0-rc.19`).
 
@@ -143,7 +145,34 @@ let context = EngineContext::default().with(named);
 
 When an engine has a `NamedOperators` in its context, `OpenDAL.named()` reads only that scope and never falls back to the process-wide table.
 
-### 5. Private OTA updates (`updater` feature)
+### 5. Write HTTP metadata and tune multipart uploads
+
+These `WriteOptions` and `Stat` fields are source-only until the next release (not in published 0.0.2); existing calls remain compatible.
+
+```tsx
+const writer = await store.openWriter("archive.tar", {
+  contentType: "application/x-tar",
+  contentEncoding: "identity",
+  contentLanguage: "en",
+  userMetadata: { owner: "alice" },
+  chunk: 8 * 1024 * 1024,
+  concurrent: 4,
+});
+try {
+  await writer.write(chunkBytes);
+  await writer.close();
+} finally {
+  writer.dispose();
+}
+
+const meta = await store.stat("archive.tar");
+meta.contentEncoding; // "identity" when returned by the backend
+meta.userMetadata; // { owner: "alice" }
+```
+
+`write`, `writeText`, and `openWriter` forward `contentEncoding`, `contentLanguage`, `userMetadata`, `chunk`, and `concurrent`. `stat()` exposes `cacheControl`, `contentDisposition`, `contentEncoding`, `contentLanguage`, `contentMd5`, and `userMetadata` when reported. `chunk`/`concurrent` must be positive integers: `0` rejects with `ERR_OUT_OF_RANGE`; fractional, negative, or overflowing JS numbers fail argument conversion with `TypeError`. Supplying `userMetadata` (including `{}`) requires backend support (`write_with_user_metadata`) and rejects with `ENOTSUP` otherwise.
+
+### 6. Private OTA updates (`updater` feature)
 
 Enable `features = ["s3", "updater"]`, then install `UpdaterRouter` once inside `Registry::setup`:
 
@@ -163,6 +192,7 @@ UpdaterRouter::new()
 - **Never overlap `reader.next()`**: concurrent `next()` calls on the same `StorageReader` immediately reject with `TypeError`.
 - **Abort after failed `writer.close()`**: a failed or cancelled `close()` blocks further `write()`/`close()` calls until `abort()` succeeds; `abort()` can be retried.
 - **`list` options (`limit`, `startAfter`)**: `startAfter` is forwarded to backends that support it, but OpenDAL does not provide a universal sorted order across entries (for example, S3/R2/OSS/GCS group directories and files separately within a page, and `azblob`, `webdav`, `gdrive`, `dropbox`, and `github` reject `startAfter` with `ENOTSUP`), and `list()` collects entries before truncating to `limit`. Do not treat the last entry's `path` as a generic pagination cursor.
+- **Write metadata and multipart tuning**: `WriteOptions` forwards `contentEncoding`, `contentLanguage`, `userMetadata`, and `chunk`/`concurrent` to `write`, `writeText`, and `openWriter`. `chunk` and `concurrent` are positive integers (`0` rejects with `ERR_OUT_OF_RANGE`; fractional, negative, or overflowing numbers fail argument conversion with `TypeError`). `userMetadata` (including `{}`) needs backend `write_with_user_metadata` support or rejects with `ENOTSUP`. Expanded `Stat`/`WriteOptions` fields are source-only until the next release, absent from published 0.0.2.
 - **Check capabilities before optional ops**: `writeCanMulti`, `copy`, `rename`, `createDir`, `presignRead`, and `presignWrite` vary by backend (`memory` rejects `copy` with `ENOTSUP`, and `webdav` uses a one-shot writer so multi-chunk `writer.write()` rejects with `ENOTSUP`).
 - **Keep `nsh-api/` in sync when modifying the crate itself**: CI runs `nsh compat check --features memory`.
 

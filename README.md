@@ -7,7 +7,7 @@ Unified cloud and object storage for [Native Shell (NSH)](https://github.com/lon
 
 Read, write, stream, list, and presign objects across S3, Cloudflare R2, MinIO, Aliyun OSS, GCS, Azure Blob, WebDAV, HTTP, Google Drive, Dropbox, OneDrive, GitHub, local filesystem, and in-memory storage — with one API from TSX and Rust.
 
-It is an [nshm](https://longbridge.github.io/nsh/docs/nshm), so a TSX app needs no Rust code of its own. `nsh-opendal` 0.0.2 targets **NSH 0.11** and **Apache OpenDAL 0.60**.
+It is an [nshm](https://longbridge.github.io/nsh/docs/nshm), so a TSX app needs no Rust code of its own. The crate targets **NSH 0.11** and **Apache OpenDAL 0.60**; the latest published release is 0.0.2.
 
 ## Quick start
 
@@ -114,6 +114,35 @@ try {
   reader.dispose();
 }
 ```
+
+### Write HTTP metadata and tune multipart uploads
+
+The expanded `Stat` and `WriteOptions` fields in this section are source-only until the next release; the published 0.0.2 crate does not include them. Install from a local source checkout with `nsh add --path ../nsh-opendal --features s3` to use them. Existing 0.0.2 calls remain compatible.
+
+`write`, `writeText`, and `openWriter` accept HTTP metadata (`contentEncoding`, `contentLanguage`), custom `userMetadata`, and multipart tuning (`chunk`, `concurrent`). `stat()` returns `cacheControl`, `contentDisposition`, `contentEncoding`, `contentLanguage`, `contentMd5`, and `userMetadata` when the backend provides them:
+
+```tsx
+const writer = await store.openWriter("archive.tar", {
+  contentType: "application/x-tar",
+  contentEncoding: "identity",
+  contentLanguage: "en",
+  userMetadata: { owner: "alice", project: "backups" },
+  chunk: 8 * 1024 * 1024,
+  concurrent: 4,
+});
+try {
+  await writer.write(chunkBytes);
+  await writer.close();
+} finally {
+  writer.dispose();
+}
+
+const meta = await store.stat("archive.tar");
+// meta.contentEncoding === "identity"
+// meta.userMetadata.owner === "alice"
+```
+
+`chunk` and `concurrent` must be positive integers: `0` rejects with `ERR_OUT_OF_RANGE`, while fractional, negative, or overflowing JS numbers fail argument conversion with `TypeError`. Supplying `userMetadata` (including an empty object) requires backend support for OpenDAL's `write_with_user_metadata`; unsupported backends reject with `ENOTSUP`. Optional metadata fields the backend does not report are omitted from the returned objects.
 
 ### Display private images in `<Image>`
 
@@ -252,7 +281,7 @@ OpenDAL failures reject with an `Error` carrying Node/NSH-style `code`, `syscall
 | `EINVAL` | Invalid configuration, same-file operation, or closed writer |
 | `EAGAIN` | Condition not matched (`ifNotExists` / `ifMatch`) or rate limited |
 | `EILSEQ` | Invalid UTF-8 in `readText` |
-| `ERR_OUT_OF_RANGE` | Invalid range, zero `limit`, or zero `expiresSecs` |
+| `ERR_OUT_OF_RANGE` | Invalid range, zero `limit`, zero `expiresSecs`, or non-positive `chunk`/`concurrent` |
 | `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` | Requested scheme was not enabled at compile time |
 | `EIO` | Other backend or transport error |
 

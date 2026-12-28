@@ -2,6 +2,8 @@
 
 Matches `nsh-api/types/nsh-opendal.d.ts` and crate-root Rust exports.
 
+The expanded `Stat`/`WriteOptions` fields below are source-only until the next release; published 0.0.2 does not include them. Existing 0.0.2 calls remain compatible.
+
 ## TSX Module: `"nsh-opendal"`
 
 ### `OpenDAL`
@@ -21,9 +23,9 @@ Matches `nsh-api/types/nsh-opendal.d.ts` and crate-root Rust exports.
 | `capabilities()` | `() => StorageCapabilities` | Runtime feature flags (`read`, `write`, `writeCanMulti`, `delete`, `list`, `stat`, `copy`, `rename`, `createDir`, `presignRead`, `presignWrite`). |
 | `read(path, options?)` | `Promise<Uint8Array>` | Explicit `length` stops cleanly at EOF; `length: 0` returns empty bytes. |
 | `readText(path, options?)` | `Promise<string>` | UTF-8 text; invalid UTF-8 rejects with `EILSEQ`. |
-| `write(path, data, options?)` | `Promise<void>` | Creates or replaces object. |
-| `writeText(path, text, options?)` | `Promise<void>` | UTF-8 write helper. |
-| `stat(path)` | `Promise<Stat>` | `mode`, `isFile`, `isDir`, `contentLength`, optional `contentType`, `etag`, `lastModifiedMs`, `version`. |
+| `write(path, data, options?)` | `Promise<void>` | Creates or replaces object; forwards all `WriteOptions`. |
+| `writeText(path, text, options?)` | `Promise<void>` | UTF-8 write helper; forwards all `WriteOptions`. |
+| `stat(path)` | `Promise<Stat>` | `mode`, `isFile`, `isDir`, `contentLength`, optional `contentType`, `etag`, `lastModifiedMs`, `version`, `cacheControl`, `contentDisposition`, `contentEncoding`, `contentLanguage`, `contentMd5`, `userMetadata`. |
 | `exists(path)` | `Promise<boolean>` | Whether `path` exists. |
 | `list(path, options?)` | `Promise<Entry[]>` | `options`: `{ recursive?, limit?, startAfter? }`. `limit: 0` rejects with `ERR_OUT_OF_RANGE`. |
 | `delete(path)` | `Promise<void>` | Deletes a single object or empty directory. |
@@ -54,7 +56,10 @@ Matches `nsh-api/types/nsh-opendal.d.ts` and crate-root Rust exports.
 ### Option types
 
 - **`ReadOptions`**: `{ offset?, length?, ifMatch?, ifNoneMatch?, version? }`
-- **`WriteOptions`**: `{ contentType?, cacheControl?, contentDisposition?, ifNotExists?, ifMatch? }`
+- **`WriteOptions`**: `{ contentType?, cacheControl?, contentDisposition?, contentEncoding?, contentLanguage?, userMetadata?, ifNotExists?, ifMatch?, chunk?, concurrent? }`
+  - `userMetadata` is `Record<string, string>` and requires backend `write_with_user_metadata` support (`ENOTSUP` otherwise), including when passing `{}`.
+  - `chunk` and `concurrent` are multipart tuning options and must be positive integers: `0` rejects with `ERR_OUT_OF_RANGE`; fractional, negative, or overflowing JS numbers fail argument conversion with `TypeError`.
+- **`Stat` optional fields**: `contentType`, `etag`, `lastModifiedMs`, `version`, `cacheControl`, `contentDisposition`, `contentEncoding`, `contentLanguage`, `contentMd5`, and `userMetadata` are omitted when the backend does not report them.
 - **`ListOptions`**: `{ recursive?, limit?, startAfter? }`
 
 ## Error codes
@@ -71,7 +76,7 @@ All OpenDAL errors reject with `Error & { code, syscall, path? }`:
 | `EINVAL` | Invalid config, same-file operation, or closed/blocked writer |
 | `EAGAIN` | Condition not matched (`ifNotExists` / `ifMatch`) or rate limited |
 | `EILSEQ` | Invalid UTF-8 in `readText` |
-| `ERR_OUT_OF_RANGE` | Range overflow, `limit: 0`, or `expiresSecs: 0` |
+| `ERR_OUT_OF_RANGE` | Range overflow, `limit: 0`, `expiresSecs: 0`, or non-positive `chunk`/`concurrent` |
 | `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` | Service feature not enabled at compile time |
 | `EIO` | Other backend or transport failure |
 

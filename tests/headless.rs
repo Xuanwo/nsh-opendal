@@ -411,6 +411,159 @@ fn js_read_ranges_reader_overlap_and_invalid_text() {
     app.wait_for("text:ok").unwrap();
 }
 
+#[cfg(feature = "memory")]
+#[test]
+fn js_write_options_expose_metadata_and_reject_invalid_multipart_tuning() {
+    let mut app = start_js(
+        r#"
+        import { mount, signal, Text, View } from "nsh";
+        import { OpenDAL } from "nsh-opendal";
+
+        const status = signal("running");
+
+        (async () => {
+          try {
+            const store = OpenDAL.open("memory");
+            const check = (label, actual, expected) => {
+              if (actual !== expected) {
+                throw new Error(label + ": got " + JSON.stringify(actual) + ", want " + JSON.stringify(expected));
+              }
+            };
+
+            // write(): HTTP metadata, user metadata, and multipart tuning.
+            await store.write("raw.bin", new Uint8Array([1, 2, 3]), {
+              contentType: "application/octet-stream",
+              cacheControl: "max-age=60",
+              contentDisposition: 'attachment; filename="raw.bin"',
+              contentEncoding: "gzip",
+              contentLanguage: "en, fr",
+              userMetadata: { owner: "opendal", tag: "write" },
+              chunk: 4,
+              concurrent: 2,
+            });
+            const raw = await store.stat("raw.bin");
+            check("raw contentType", raw.contentType, "application/octet-stream");
+            check("raw cacheControl", raw.cacheControl, "max-age=60");
+            check("raw contentDisposition", raw.contentDisposition, 'attachment; filename="raw.bin"');
+            check("raw contentEncoding", raw.contentEncoding, "gzip");
+            check("raw contentLanguage", raw.contentLanguage, "en, fr");
+            check("raw userMetadata owner", raw.userMetadata && raw.userMetadata.owner, "opendal");
+            check("raw userMetadata tag", raw.userMetadata && raw.userMetadata.tag, "write");
+            check("raw contentMd5 absent", raw.contentMd5, undefined);
+
+            // writeText(): forwards the same options.
+            await store.writeText("note.txt", "hello", {
+              contentType: "text/plain",
+              cacheControl: "no-cache",
+              contentDisposition: "inline",
+              contentEncoding: "identity",
+              contentLanguage: "zh-CN",
+              userMetadata: { owner: "text" },
+              chunk: 16,
+              concurrent: 3,
+            });
+            check("note text", await store.readText("note.txt"), "hello");
+            const note = await store.stat("note.txt");
+            check("note contentType", note.contentType, "text/plain");
+            check("note cacheControl", note.cacheControl, "no-cache");
+            check("note contentDisposition", note.contentDisposition, "inline");
+            check("note contentEncoding", note.contentEncoding, "identity");
+            check("note contentLanguage", note.contentLanguage, "zh-CN");
+            check("note userMetadata", note.userMetadata && note.userMetadata.owner, "text");
+
+            // writeText() without options clears the previous optional metadata.
+            await store.writeText("note.txt", "plain");
+            const plain = await store.stat("note.txt");
+            check("plain contentEncoding", plain.contentEncoding, undefined);
+            check("plain contentLanguage", plain.contentLanguage, undefined);
+            check("plain userMetadata", plain.userMetadata, undefined);
+
+            // Empty user metadata is forwarded and preserved as an empty map.
+            await store.writeText("empty-meta.txt", "x", { userMetadata: {} });
+            const empty = await store.stat("empty-meta.txt");
+            if (empty.userMetadata === null || empty.userMetadata === undefined) {
+              throw new Error("expected an empty userMetadata object, got " + JSON.stringify(empty.userMetadata));
+            }
+            check("empty userMetadata keys", Object.keys(empty.userMetadata).length, 0);
+
+            // openWriter(): forwards metadata, user metadata, and tuning.
+            const writer = await store.openWriter("stream.txt", {
+              contentType: "text/plain; charset=utf-8",
+              cacheControl: "private",
+              contentDisposition: "inline",
+              contentEncoding: "deflate",
+              contentLanguage: "ja",
+              userMetadata: { owner: "writer", part: "all" },
+              chunk: 8,
+              concurrent: 2,
+            });
+            try {
+              await writer.writeText("part-1-");
+              await writer.writeText("part-2");
+              await writer.close();
+            } finally {
+              writer.dispose();
+            }
+            check("stream text", await store.readText("stream.txt"), "part-1-part-2");
+            const stream = await store.stat("stream.txt");
+            check("stream contentType", stream.contentType, "text/plain; charset=utf-8");
+            check("stream cacheControl", stream.cacheControl, "private");
+            check("stream contentDisposition", stream.contentDisposition, "inline");
+            check("stream contentEncoding", stream.contentEncoding, "deflate");
+            check("stream contentLanguage", stream.contentLanguage, "ja");
+            check("stream userMetadata owner", stream.userMetadata && stream.userMetadata.owner, "writer");
+            check("stream userMetadata part", stream.userMetadata && stream.userMetadata.part, "all");
+
+            // Zero chunk/concurrent rejects with ERR_OUT_OF_RANGE on all write entry points.
+            const calls = [
+              ["write", (opts) => store.write("reject.bin", new Uint8Array([1]), opts)],
+              ["writeText", (opts) => store.writeText("reject.txt", "x", opts)],
+              ["openWriter", (opts) => store.openWriter("reject-writer.txt", opts)],
+            ];
+            for (const [name, call] of calls) {
+              for (const [label, opts] of [
+                ["chunk 0", { chunk: 0 }],
+                ["concurrent 0", { concurrent: 0 }],
+              ]) {
+                let code = null;
+                try {
+                  await call(opts);
+                } catch (err) {
+                  code = err.code;
+                }
+                check(name + " " + label + " code", code, "ERR_OUT_OF_RANGE");
+              }
+              for (const [label, opts] of [
+                ["fractional chunk", { chunk: 1.5 }],
+                ["fractional concurrent", { concurrent: 1.5 }],
+                ["overflow chunk", { chunk: 2 ** 64 }],
+                ["overflow concurrent", { concurrent: 2 ** 64 }],
+                ["negative chunk", { chunk: -1 }],
+              ]) {
+                let errorName = null;
+                try {
+                  await call(opts);
+                } catch (err) {
+                  errorName = err.name;
+                }
+                check(name + " " + label + " error", errorName, "TypeError");
+              }
+            }
+
+            store.dispose();
+            status.set("ok");
+          } catch (err) {
+            status.set("err:" + (err.code ?? err.name ?? "") + ":" + err.message);
+          }
+        })();
+
+        mount(() => View({ children: Text({ children: () => status() }) }));
+        "#,
+    );
+
+    app.wait_for("text:ok").unwrap();
+}
+
 #[cfg(feature = "fs")]
 #[test]
 fn js_open_fs_roundtrip() {
