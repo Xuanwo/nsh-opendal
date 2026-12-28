@@ -41,7 +41,7 @@ nsh add nsh-opendal --features s3
 Or directly from GitHub:
 
 ```sh
-nsh add github:Xuanwo/nsh-opendal --features s3
+nsh add github:native-shell/nsh-opendal --features s3
 ```
 
 Enable multiple backends as needed, for example `--features s3,r2,webdav`.
