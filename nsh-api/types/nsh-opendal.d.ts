@@ -22,7 +22,7 @@ export interface ListOptions {
   recursive?: boolean | null;
   /** Maximum number of entries to return. */
   limit?: number | null;
-  /** Forwarded to OpenDAL `list_with(...).start_after(...)` on backends that support it; entry order is backend-defined and not a generic pagination cursor. */
+  /** Forwarded to OpenDAL `list_with(...).start_after(...)` on backends that support it; other backends reject with `ENOTSUP`. Entry order is backend-defined and not a generic pagination cursor. */
   startAfter?: string | null;
 }
 

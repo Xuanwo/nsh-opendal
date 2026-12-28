@@ -15,7 +15,7 @@ Only services whose Cargo feature is enabled in `nsh.json` or `Cargo.toml` are a
 | `gcs` | `gcs` | no | yes | Google Cloud Storage. Uses `reqsign-rustcrypto` (`rsa 0.10.0`). |
 | `azblob` | `azblob` | no | yes | Azure Blob Storage. Uses `reqsign-rustcrypto` (`rsa 0.10.0`). |
 | `webdav` | `webdav` | no | no | WebDAV (Nextcloud, Synology, self-hosted DAV). |
-| `http` | `http` | no | no | Read-only HTTP file server. |
+| `http` | `http` | no | read only | Read-only HTTP file server. `presignRead` works only without `username` / `password` / `token`. |
 | `gdrive` | `gdrive` | no | no | Google Drive. Uses `reqsign-rustcrypto` (`rsa 0.10.0`). |
 | `dropbox` | `dropbox` | no | no | Dropbox. |
 | `onedrive` | `onedrive` | no | no | Microsoft OneDrive. |
@@ -36,7 +36,7 @@ OpenDAL.open("s3", {
   // Optional:
   // root: "/prefix",
   // session_token: "...",
-  // allow_anonymous: "true",
+  // skip_signature: "true", // public buckets: send unsigned requests
   // disable_config_load: "true",
   // disable_ec2_metadata: "true",
 });
@@ -104,7 +104,7 @@ OpenDAL.open("gcs", {
   credential: "<base64-encoded-service-account-json>",
   // credential_path: "/path/to/key.json",
   // token: "<oauth-access-token>",
-  // allow_anonymous: "true",
+  // skip_signature: "true", // public buckets: send unsigned requests
   // Optional: root, endpoint, predefined_acl, disable_vm_metadata, disable_config_load
 });
 ```
