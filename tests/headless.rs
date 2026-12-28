@@ -43,6 +43,157 @@ fn memory_operator_with(value: &str) -> opendal::Operator {
 }
 
 #[cfg(feature = "memory")]
+mod listing_metadata_fixture {
+    use std::sync::Arc;
+
+    use nsh_opendal::opendal::raw::{
+        Layer, OpCompose, OpCopy, OpCreateDir, OpList, OpPresign, OpRead, OpRename, OpRestore,
+        OpStat, OpWrite, RpCreateDir, RpPresign, RpRename, RpRestore, RpStat, Service, ServiceInfo,
+        Servicer, Timestamp, oio,
+    };
+    use nsh_opendal::opendal::{self, Capability, Hints, OperationContext, Operator, Result};
+
+    pub(super) const LISTING_ETAG: &str = "\"listing-etag\"";
+    pub(super) const LISTING_MODIFIED_MS: i64 = 1_700_000_000_123;
+
+    pub(super) fn operator() -> Operator {
+        opendal::install_default();
+        let op = Operator::via_iter("memory", std::iter::empty::<(String, String)>()).unwrap();
+        op.layer(ListingMetadataLayer)
+            .layer(opendal::layers::CapabilityOverrideLayer::from_overrides("stat=false").unwrap())
+    }
+
+    #[derive(Debug)]
+    struct ListingMetadataLayer;
+
+    impl Layer for ListingMetadataLayer {
+        fn apply_service(&self, srv: Servicer) -> Servicer {
+            Arc::new(ListingMetadataService { inner: srv })
+        }
+    }
+
+    #[derive(Debug)]
+    struct ListingMetadataService {
+        inner: Servicer,
+    }
+
+    impl Service for ListingMetadataService {
+        type Reader = oio::Reader;
+        type Writer = oio::Writer;
+        type Lister = oio::Lister;
+        type Deleter = oio::Deleter;
+        type Copier = oio::Copier;
+        type Composer = oio::Composer;
+
+        fn info(&self) -> ServiceInfo {
+            self.inner.info()
+        }
+
+        fn capability(&self) -> Capability {
+            self.inner.capability()
+        }
+
+        fn hints(&self) -> Hints {
+            self.inner.hints()
+        }
+
+        async fn create_dir(
+            &self,
+            ctx: &OperationContext,
+            path: &str,
+            args: OpCreateDir,
+        ) -> Result<RpCreateDir> {
+            self.inner.create_dir(ctx, path, args).await
+        }
+
+        async fn stat(&self, ctx: &OperationContext, path: &str, args: OpStat) -> Result<RpStat> {
+            self.inner.stat(ctx, path, args).await
+        }
+
+        fn read(&self, ctx: &OperationContext, path: &str, args: OpRead) -> Result<Self::Reader> {
+            self.inner.read(ctx, path, args)
+        }
+
+        fn write(&self, ctx: &OperationContext, path: &str, args: OpWrite) -> Result<Self::Writer> {
+            self.inner.write(ctx, path, args)
+        }
+
+        fn delete(&self, ctx: &OperationContext) -> Result<Self::Deleter> {
+            self.inner.delete(ctx)
+        }
+
+        fn list(&self, ctx: &OperationContext, path: &str, args: OpList) -> Result<Self::Lister> {
+            let inner = self.inner.list(ctx, path, args)?;
+            Ok(Box::new(ListingMetadataLister { inner }))
+        }
+
+        fn copy(
+            &self,
+            ctx: &OperationContext,
+            from: &str,
+            to: &str,
+            args: OpCopy,
+        ) -> Result<Self::Copier> {
+            self.inner.copy(ctx, from, to, args)
+        }
+
+        fn compose(
+            &self,
+            ctx: &OperationContext,
+            to: &str,
+            args: OpCompose,
+        ) -> Result<Self::Composer> {
+            self.inner.compose(ctx, to, args)
+        }
+
+        async fn rename(
+            &self,
+            ctx: &OperationContext,
+            from: &str,
+            to: &str,
+            args: OpRename,
+        ) -> Result<RpRename> {
+            self.inner.rename(ctx, from, to, args).await
+        }
+
+        async fn restore(
+            &self,
+            ctx: &OperationContext,
+            path: &str,
+            args: OpRestore,
+        ) -> Result<RpRestore> {
+            self.inner.restore(ctx, path, args).await
+        }
+
+        async fn presign(
+            &self,
+            ctx: &OperationContext,
+            path: &str,
+            args: OpPresign,
+        ) -> Result<RpPresign> {
+            self.inner.presign(ctx, path, args).await
+        }
+    }
+
+    struct ListingMetadataLister {
+        inner: oio::Lister,
+    }
+
+    impl oio::List for ListingMetadataLister {
+        async fn next(&mut self) -> Result<Option<oio::Entry>> {
+            let Some(entry) = self.inner.next().await? else {
+                return Ok(None);
+            };
+            let mut builder = entry.metadata().clone().into_builder();
+            builder
+                .etag(LISTING_ETAG)
+                .last_modified(Timestamp::from_millisecond(LISTING_MODIFIED_MS)?);
+            Ok(Some(oio::Entry::new(entry.path(), builder.build())))
+        }
+    }
+}
+
+#[cfg(feature = "memory")]
 #[test]
 fn js_open_memory_crud_list_and_streaming() {
     let mut app = start_js(
@@ -562,6 +713,169 @@ fn js_write_options_expose_metadata_and_reject_invalid_multipart_tuning() {
     );
 
     app.wait_for("text:ok").unwrap();
+}
+
+#[cfg(feature = "memory")]
+#[test]
+fn js_open_lister_streams_limits_closes_and_rejects_overlap() {
+    let mut app = start_js(
+        r#"
+        import { mount, signal, Text, View } from "nsh";
+        import { OpenDAL } from "nsh-opendal";
+
+        const status = signal("running");
+
+        (async () => {
+          try {
+            const store = OpenDAL.open("memory");
+            await store.writeText("items/a.txt", "a");
+            await store.writeText("items/b.txt", "b");
+            await store.writeText("items/sub/c.txt", "c");
+
+            // Full recursive streaming list.
+            const lister = await store.openLister("items/", { recursive: true });
+            const paths = [];
+            for (;;) {
+              const entry = await lister.next();
+              if (entry === null) break;
+              if (entry.isFile) paths.push(entry.path);
+            }
+            await lister.close();
+            lister.dispose();
+            paths.sort();
+            if (paths.join(",") !== "items/a.txt,items/b.txt,items/sub/c.txt") {
+              throw new Error("unexpected recursive paths: " + JSON.stringify(paths));
+            }
+
+            // Explicit limit stops after N entries.
+            const limited = await store.openLister("items/", { recursive: true, limit: 2 });
+            let count = 0;
+            while ((await limited.next()) !== null) {
+              count += 1;
+            }
+            limited.dispose();
+            if (count !== 2) {
+              throw new Error("expected 2 entries with limit:2, got " + count);
+            }
+
+            // limit: 0 rejects with ERR_OUT_OF_RANGE.
+            let zeroCode = null;
+            try {
+              await store.openLister("items/", { limit: 0 });
+            } catch (err) {
+              zeroCode = err.code;
+            }
+            if (zeroCode !== "ERR_OUT_OF_RANGE") {
+              throw new Error("expected ERR_OUT_OF_RANGE for limit:0, got " + zeroCode);
+            }
+
+            // Overlapping next() rejects immediately with TypeError.
+            const overlap = await store.openLister("items/");
+            const first = overlap.next();
+            let overlapName = null;
+            try {
+              await overlap.next();
+            } catch (err) {
+              overlapName = err.name;
+            }
+            if (overlapName !== "TypeError") {
+              throw new Error("expected TypeError for overlapping next, got " + overlapName);
+            }
+            await first;
+            await overlap.close();
+            if ((await overlap.next()) !== null) {
+              throw new Error("expected null after close()");
+            }
+            overlap.dispose();
+
+            store.dispose();
+            status.set("ok");
+          } catch (err) {
+            status.set("err:" + (err.code ?? "") + ":" + err.message);
+          }
+        })();
+
+        mount(() => View({ children: Text({ children: () => status() }) }));
+        "#,
+    );
+
+    app.wait_for("text:ok").unwrap();
+}
+
+#[cfg(feature = "memory")]
+#[test]
+fn js_list_and_open_lister_expose_listing_metadata_without_stat() {
+    register_named("listing-metadata", listing_metadata_fixture::operator());
+    let mut app = start_js(
+        r#"
+        import { mount, signal, Text, View } from "nsh";
+        import { OpenDAL } from "nsh-opendal";
+
+        const status = signal("running");
+
+        (async () => {
+          try {
+            const store = OpenDAL.named("listing-metadata");
+            if (store.capabilities().stat) {
+              throw new Error("listing metadata fixture must not expose stat");
+            }
+
+            await store.writeText("entries/a.txt", "a");
+            await store.writeText("entries/b.txt", "b");
+
+            const expectedEtag = '"listing-etag"';
+            const expectedMs = 1700000000123;
+            const checkEntry = (label, entry) => {
+              if (!entry.isFile) {
+                throw new Error(label + ": expected file: " + JSON.stringify(entry));
+              }
+              if (entry.lastModifiedMs !== expectedMs) {
+                throw new Error(label + ": lastModifiedMs=" + entry.lastModifiedMs);
+              }
+              if (entry.etag !== expectedEtag) {
+                throw new Error(label + ": etag=" + entry.etag);
+              }
+            };
+
+            const listed = await store.list("entries/");
+            if (listed.length !== 2) {
+              throw new Error("expected 2 listed entries, got " + listed.length);
+            }
+            const listedByName = Object.fromEntries(listed.map((entry) => [entry.name, entry]));
+            checkEntry("list a", listedByName["a.txt"]);
+            checkEntry("list b", listedByName["b.txt"]);
+
+            const lister = await store.openLister("entries/");
+            const streamedNames = [];
+            try {
+              for (;;) {
+                const entry = await lister.next();
+                if (entry === null) break;
+                checkEntry("lister " + entry.name, entry);
+                streamedNames.push(entry.name);
+              }
+            } finally {
+              await lister.close();
+              lister.dispose();
+            }
+            streamedNames.sort();
+            if (streamedNames.join(",") !== "a.txt,b.txt") {
+              throw new Error("unexpected streamed names: " + JSON.stringify(streamedNames));
+            }
+
+            store.dispose();
+            status.set("ok");
+          } catch (err) {
+            status.set("err:" + (err.code ?? err.name ?? "") + ":" + err.message);
+          }
+        })();
+
+        mount(() => View({ children: Text({ children: () => status() }) }));
+        "#,
+    );
+
+    app.wait_for("text:ok").unwrap();
+    assert!(unregister_named("listing-metadata").is_some());
 }
 
 #[cfg(feature = "fs")]

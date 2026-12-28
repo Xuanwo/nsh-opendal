@@ -36,7 +36,7 @@ pub use service::{
 };
 pub use storage::{
     Entry, ListOptions, OpenDAL, PresignedRequest, ReadOptions, Stat, Storage, StorageCapabilities,
-    StorageReader, StorageWriter, WriteOptions,
+    StorageLister, StorageReader, StorageWriter, WriteOptions,
 };
 
 /// Registers `nsh-opendal`'s module and classes for TSX apps.
@@ -45,6 +45,7 @@ fn native(registry: &mut Registry) {
     registry
         .module::<OpenDAL>()
         .class::<Storage>()
+        .class::<StorageLister>()
         .class::<StorageReader>()
         .class::<StorageWriter>();
 }

@@ -2,7 +2,7 @@
 
 Matches `nsh-api/types/nsh-opendal.d.ts` and crate-root Rust exports.
 
-The expanded `Stat`/`WriteOptions` fields below are source-only until the next release; published 0.0.2 does not include them. Existing 0.0.2 calls remain compatible.
+`openLister` / `StorageLister`, listing `Entry` metadata, and the expanded `Stat`/`WriteOptions` fields below require `nsh-opendal` 0.0.3+ or a source checkout containing them; the published 0.0.2 release does not include them, and existing 0.0.2 calls remain compatible.
 
 ## TSX Module: `"nsh-opendal"`
 
@@ -27,7 +27,7 @@ The expanded `Stat`/`WriteOptions` fields below are source-only until the next r
 | `writeText(path, text, options?)` | `Promise<void>` | UTF-8 write helper; forwards all `WriteOptions`. |
 | `stat(path)` | `Promise<Stat>` | `mode`, `isFile`, `isDir`, `contentLength`, optional `contentType`, `etag`, `lastModifiedMs`, `version`, `cacheControl`, `contentDisposition`, `contentEncoding`, `contentLanguage`, `contentMd5`, `userMetadata`. |
 | `exists(path)` | `Promise<boolean>` | Whether `path` exists. |
-| `list(path, options?)` | `Promise<Entry[]>` | `options`: `{ recursive?, limit?, startAfter? }`. `limit: 0` rejects with `ERR_OUT_OF_RANGE`. |
+| `list(path, options?)` | `Promise<Entry[]>` | `options`: `{ recursive?, limit?, startAfter? }`. Collects entries across pages before truncating to `limit`; `limit: 0` rejects with `ERR_OUT_OF_RANGE`. Entries include listing `lastModifiedMs`/`etag` when provided by the backend. |
 | `delete(path)` | `Promise<void>` | Deletes a single object or empty directory. |
 | `removeAll(path)` | `Promise<void>` | Recursively removes `path` and descendants. |
 | `createDir(path)` | `Promise<void>` | Creates directory marker (appends trailing `/` if missing). |
@@ -35,9 +35,18 @@ The expanded `Stat`/`WriteOptions` fields below are source-only until the next r
 | `rename(from, to)` | `Promise<void>` | Server-side rename (check `capabilities().rename`). |
 | `presignRead(path, expiresSecs)` | `Promise<PresignedRequest>` | `{ method, url, headers }`; `expiresSecs` must be `> 0`. |
 | `presignWrite(path, expiresSecs)` | `Promise<PresignedRequest>` | `{ method, url, headers }`; `expiresSecs` must be `> 0`. |
+| `openLister(path, options?)` | `Promise<StorageLister>` | Streaming directory lister; same `ListOptions` as `list()`. `limit: 0` rejects with `ERR_OUT_OF_RANGE`. Prefer this over `list()` for large prefixes or early exit. |
 | `openReader(path, options?)` | `Promise<StorageReader>` | Streaming chunk reader. |
 | `openWriter(path, options?)` | `Promise<StorageWriter>` | Streaming chunk writer. |
 | `dispose()` / `[Symbol.dispose]()` | `void` | Frees the Rust handle immediately. |
+
+### `StorageLister`
+
+- `next(): Promise<Entry | null>` — Returns next entry or `null` at EOF / after `close()`. Concurrent `next()` rejects immediately with `TypeError`.
+- `close(): Promise<void>` — Releases the underlying lister. Waits for any pending `next()` to finish and does not cancel an in-flight request.
+- `dispose()` / `[Symbol.dispose]()`
+
+`openLister()` yields entries incrementally instead of collecting them like `list()`. The same `startAfter` rules apply: unsupported backends reject with `ENOTSUP`, and entry order is backend-defined, not a generic pagination cursor.
 
 ### `StorageReader`
 
@@ -60,6 +69,7 @@ The expanded `Stat`/`WriteOptions` fields below are source-only until the next r
   - `userMetadata` is `Record<string, string>` and requires backend `write_with_user_metadata` support (`ENOTSUP` otherwise), including when passing `{}`.
   - `chunk` and `concurrent` are multipart tuning options and must be positive integers: `0` rejects with `ERR_OUT_OF_RANGE`; fractional, negative, or overflowing JS numbers fail argument conversion with `TypeError`.
 - **`Stat` optional fields**: `contentType`, `etag`, `lastModifiedMs`, `version`, `cacheControl`, `contentDisposition`, `contentEncoding`, `contentLanguage`, `contentMd5`, and `userMetadata` are omitted when the backend does not report them.
+- **`Entry`**: `{ path, name, mode, isFile, isDir, contentLength, lastModifiedMs?, etag? }`; `lastModifiedMs` and `etag` come from listing metadata on both `list()` and `openLister()` without extra `stat()` calls and are omitted when unavailable.
 - **`ListOptions`**: `{ recursive?, limit?, startAfter? }`
 
 ## Error codes

@@ -98,7 +98,7 @@ pub struct WriteOptions {
     pub concurrent: Option<u64>,
 }
 
-/// Options for `Storage.list`.
+/// Options for `Storage.list` and `Storage.openLister`.
 #[derive(Debug, Clone, Default, PartialEq, JsObject)]
 #[prop(exact)]
 pub struct ListOptions {
@@ -156,7 +156,7 @@ pub struct Stat {
     pub user_metadata: Option<BTreeMap<String, String>>,
 }
 
-/// A single entry returned by `Storage.list`.
+/// A single entry returned by `Storage.list` and `Storage.openLister`.
 #[derive(Debug, Clone, PartialEq, JsObject)]
 pub struct Entry {
     /// Full path relative to the operator root.
@@ -171,6 +171,13 @@ pub struct Entry {
     pub is_dir: bool,
     /// Content length in bytes when provided by listing metadata.
     pub content_length: u64,
+    /// Last modification timestamp in milliseconds since the Unix epoch, when
+    /// provided by listing metadata.
+    #[prop(skip_none)]
+    pub last_modified_ms: Option<f64>,
+    /// Entity tag from listing metadata, if known.
+    #[prop(skip_none)]
+    pub etag: Option<String>,
 }
 
 /// A presigned HTTP request returned by `Storage.presignRead` or
@@ -468,6 +475,26 @@ impl Storage {
         }))
     }
 
+    /// Opens a streaming lister for `path` (yields entries incrementally via
+    /// `next()`). Prefer this over `list()` for large prefixes.
+    pub fn open_lister(
+        &self,
+        path: String,
+        options: Option<ListOptions>,
+    ) -> Result<Later<StorageLister>, JsError> {
+        let op = self.op.clone();
+        let opts = options.unwrap_or_default();
+        if opts.limit == Some(0) {
+            return Err(
+                JsError::Range("openLister: `limit` must be at least 1".into())
+                    .with_code("ERR_OUT_OF_RANGE"),
+            );
+        }
+        Ok(Later::new(async move {
+            open_lister_inner(&op, path, opts).await
+        }))
+    }
+
     /// Opens a streaming reader for `path` (reads chunks sequentially via
     /// `next()`). Prefer this over `read()` for large objects.
     pub fn open_reader(
@@ -496,6 +523,138 @@ impl Storage {
         Ok(Later::new(async move {
             open_writer_inner(&op, path, opts, tuning).await
         }))
+    }
+}
+
+struct ListerState {
+    path: String,
+    inner: Mutex<ListerInner>,
+    listing: AtomicBool,
+}
+
+struct ListerInner {
+    lister: Option<opendal::Lister>,
+    remaining: Option<usize>,
+    done: bool,
+}
+
+struct ListerReading(Arc<ListerState>);
+
+impl Drop for ListerReading {
+    fn drop(&mut self) {
+        self.0.listing.store(false, Ordering::Release);
+    }
+}
+
+impl ListerState {
+    fn start_next(self: &Arc<Self>) -> Result<ListerReading, JsError> {
+        if self.listing.swap(true, Ordering::AcqRel) {
+            return Err(JsError::Type(
+                "StorageLister.next() already has an outstanding read".into(),
+            ));
+        }
+        Ok(ListerReading(self.clone()))
+    }
+}
+
+/// A streaming directory lister returned by `Storage.openLister`.
+#[class]
+pub struct StorageLister {
+    state: Arc<ListerState>,
+}
+
+#[class]
+impl StorageLister {
+    /// Reads the next entry, or resolves with `null` at the end of the listing
+    /// or after `close()`. Overlapping calls reject immediately with a
+    /// `TypeError`.
+    pub fn next(&self) -> Result<Later<Option<Entry>>, JsError> {
+        let reading = self.state.start_next()?;
+        let state = self.state.clone();
+        Ok(Later::new(async move {
+            let _reading = reading;
+            next_lister_entry(&state).await
+        }))
+    }
+
+    /// Closes the lister and releases its underlying stream.
+    pub fn close(&self) -> Result<Later<()>, JsError> {
+        let state = self.state.clone();
+        Ok(Later::new::<JsError>(async move {
+            let mut inner = state.inner.lock().await;
+            inner.lister = None;
+            inner.remaining = Some(0);
+            inner.done = true;
+            Ok(())
+        }))
+    }
+}
+
+async fn open_lister_inner(
+    op: &Operator,
+    path: String,
+    opts: ListOptions,
+) -> Result<StorageLister, JsError> {
+    let mut req = op.lister_with(&path);
+    if opts.recursive.unwrap_or(false) {
+        req = req.recursive(true);
+    }
+    if let Some(limit) = opts.limit {
+        req = req.limit(limit as usize);
+    }
+    if let Some(ref start_after) = opts.start_after {
+        req = req.start_after(start_after);
+    }
+    let lister = req
+        .await
+        .map_err(|err| error::from_opendal(err, "openLister", Some(&path)))?;
+
+    Ok(StorageLister {
+        state: Arc::new(ListerState {
+            path,
+            inner: Mutex::new(ListerInner {
+                lister: Some(lister),
+                remaining: opts.limit.map(|n| n as usize),
+                done: false,
+            }),
+            listing: AtomicBool::new(false),
+        }),
+    })
+}
+
+async fn next_lister_entry(state: &ListerState) -> Result<Option<Entry>, JsError> {
+    let mut inner = state.inner.lock().await;
+    if inner.done || inner.remaining == Some(0) {
+        inner.lister = None;
+        inner.done = true;
+        return Ok(None);
+    }
+    let Some(lister) = inner.lister.as_mut() else {
+        inner.done = true;
+        return Ok(None);
+    };
+    let next = std::future::poll_fn(|cx| std::pin::Pin::new(&mut *lister).poll_next(cx)).await;
+    match next {
+        Some(Ok(entry)) => {
+            if let Some(rem) = inner.remaining.as_mut() {
+                *rem = rem.saturating_sub(1);
+                if *rem == 0 {
+                    inner.lister = None;
+                    inner.done = true;
+                }
+            }
+            Ok(Some(entry_from_opendal(&entry)))
+        }
+        Some(Err(err)) => {
+            inner.lister = None;
+            inner.done = true;
+            Err(error::from_opendal(err, "list", Some(&state.path)))
+        }
+        None => {
+            inner.lister = None;
+            inner.done = true;
+            Ok(None)
+        }
     }
 }
 
@@ -1090,17 +1249,28 @@ async fn list_entries(
         {
             break;
         }
-        let meta = entry.metadata();
-        out.push(Entry {
-            path: entry.path().to_owned(),
-            name: entry.name().to_owned(),
-            mode: mode_str(meta.mode()).to_owned(),
-            is_file: meta.is_file(),
-            is_dir: meta.is_dir(),
-            content_length: meta.content_length(),
-        });
+        out.push(entry_from_opendal(&entry));
     }
     Ok(out)
+}
+
+fn entry_from_opendal(entry: &opendal::Entry) -> Entry {
+    let meta = entry.metadata();
+    Entry {
+        path: entry.path().to_owned(),
+        name: entry.name().to_owned(),
+        mode: mode_str(meta.mode()).to_owned(),
+        is_file: meta.is_file(),
+        is_dir: meta.is_dir(),
+        content_length: meta.content_length(),
+        last_modified_ms: last_modified_ms(meta),
+        etag: meta.etag().map(str::to_owned),
+    }
+}
+
+fn last_modified_ms(meta: &opendal::Metadata) -> Option<f64> {
+    meta.last_modified()
+        .map(|ts| ts.into_inner().as_millisecond() as f64)
 }
 
 fn mode_str(mode: EntryMode) -> &'static str {
@@ -1119,9 +1289,7 @@ fn stat_from_meta(meta: &opendal::Metadata) -> Stat {
         content_length: meta.content_length(),
         content_type: meta.content_type().map(str::to_owned),
         etag: meta.etag().map(str::to_owned),
-        last_modified_ms: meta
-            .last_modified()
-            .map(|ts| ts.into_inner().as_millisecond() as f64),
+        last_modified_ms: last_modified_ms(meta),
         version: meta.version().map(str::to_owned),
         cache_control: meta.cache_control().map(str::to_owned),
         content_disposition: meta.content_disposition().map(str::to_owned),
@@ -1207,6 +1375,47 @@ mod tests {
             .await
             .unwrap();
         assert!(empty.is_empty());
+    }
+
+    #[tokio::test]
+    async fn lister_streams_respects_limit_close_and_rejects_overlap() {
+        let op = mem_op();
+        op.write("dir/a.txt", "a").await.unwrap();
+        op.write("dir/b.txt", "b").await.unwrap();
+        op.write("dir/c.txt", "c").await.unwrap();
+
+        let lister = open_lister_inner(&op, "dir/".into(), ListOptions::default())
+            .await
+            .unwrap();
+        let mut names = Vec::new();
+        while let Some(entry) = next_lister_entry(&lister.state).await.unwrap() {
+            names.push(entry.name);
+        }
+        names.sort();
+        assert_eq!(names, ["a.txt", "b.txt", "c.txt"]);
+
+        let limited = open_lister_inner(
+            &op,
+            "dir/".into(),
+            ListOptions {
+                limit: Some(2),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut count = 0;
+        while next_lister_entry(&limited.state).await.unwrap().is_some() {
+            count += 1;
+        }
+        assert_eq!(count, 2);
+
+        let overlapping = open_lister_inner(&op, "dir/".into(), ListOptions::default())
+            .await
+            .unwrap();
+        let _guard = overlapping.state.start_next().unwrap();
+        let err = overlapping.state.start_next().err().unwrap();
+        assert!(matches!(err, JsError::Type(_)));
     }
 
     #[tokio::test]
