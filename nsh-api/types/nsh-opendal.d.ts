@@ -22,7 +22,7 @@ export interface ListOptions {
   recursive?: boolean | null;
   /** Maximum number of entries to return. */
   limit?: number | null;
-  /** Return entries after this key on backends that support ordered `start_after` listing (for example `s3`, `r2`, `oss`, `gcs`). */
+  /** Forwarded to OpenDAL `list_with(...).start_after(...)` on backends that support it; entry order is backend-defined and not a generic pagination cursor. */
   startAfter?: string | null;
 }
 
@@ -145,7 +145,7 @@ export declare class Storage {
   stat(path: string): Promise<Stat>;
   /** Returns whether `path` exists. */
   exists(path: string): Promise<boolean>;
-  /** Lists entries under `path`. Pass `{ recursive: true }` for all descendants, and `{ limit, startAfter }` on backends that support ordered `start_after` listing. */
+  /** Lists entries under `path`. Pass `{ recursive: true }` for all descendants; `startAfter` is forwarded where supported by the backend with no universal ordering guarantee. */
   list(path: string, options?: ListOptions | null): Promise<(Entry)[]>;
   /** Deletes a single object or empty directory at `path`. */
   delete(path: string): Promise<void>;

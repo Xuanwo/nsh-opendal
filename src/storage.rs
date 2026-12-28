@@ -94,8 +94,9 @@ pub struct ListOptions {
     pub recursive: Option<bool>,
     /// Maximum number of entries to return.
     pub limit: Option<u32>,
-    /// Return entries after this key on backends that support ordered
-    /// `start_after` listing (for example `s3`, `r2`, `oss`, `gcs`).
+    /// Forwarded to OpenDAL `list_with(...).start_after(...)` on backends that
+    /// support it; entry order is backend-defined and not a generic pagination
+    /// cursor.
     pub start_after: Option<String>,
 }
 
@@ -311,8 +312,8 @@ impl Storage {
     }
 
     /// Lists entries under `path`. Pass `{ recursive: true }` for all
-    /// descendants, and `{ limit, startAfter }` on backends that support
-    /// ordered `start_after` listing.
+    /// descendants; `startAfter` is forwarded where supported by the backend
+    /// with no universal ordering guarantee.
     pub fn list(
         &self,
         path: String,

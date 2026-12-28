@@ -162,7 +162,7 @@ UpdaterRouter::new()
 - **Dispose handles**: call `storage.dispose()`, `reader.dispose()`, and `writer.dispose()` when finished (or use `using`) instead of waiting for GC.
 - **Never overlap `reader.next()`**: concurrent `next()` calls on the same `StorageReader` immediately reject with `TypeError`.
 - **Abort after failed `writer.close()`**: a failed or cancelled `close()` blocks further `write()`/`close()` calls until `abort()` succeeds; `abort()` can be retried.
-- **Paginate large lists only where supported**: `list(path, { limit, startAfter })` returns an array; passing the last entry's `path` as `startAfter` only works on backends that support `start_after` with lexicographically ordered listing from page 1 (such as `s3`, `r2`, `oss`, `gcs`). `azblob` rejects `start_after`, `webdav` does not support it, and `fs` does not guarantee sorted order without a marker.
+- **`list` options (`limit`, `startAfter`)**: `startAfter` is forwarded to backends that support it, but OpenDAL does not provide a universal sorted order across entries (for example, S3/R2/OSS/GCS group directories and files separately within a page, `azblob` rejects `start_after`, and `webdav` does not support it), and `list()` collects entries before truncating to `limit`. Do not treat the last entry's `path` as a generic pagination cursor.
 - **Check capabilities before optional ops**: `writeCanMulti`, `copy`, `rename`, `createDir`, `presignRead`, and `presignWrite` vary by backend (`memory` rejects `copy` with `ENOTSUP`, and `webdav` uses a one-shot writer so multi-chunk `writer.write()` rejects with `ENOTSUP`).
 - **Keep `nsh-api/` in sync when modifying the crate itself**: CI runs `nsh compat check --features memory`.
 
