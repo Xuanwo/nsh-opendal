@@ -30,7 +30,7 @@ Matches `nsh-api/types/nsh-opendal.d.ts` and crate-root Rust exports.
 | `stat(path, options?)` | `Promise<Stat>` | `mode`, `isFile`, `isDir`, `contentLength`, optional `contentType`, `etag`, `lastModifiedMs`, `version`. `options`: `{ version?, ifMatch?, ifNoneMatch?, signal? }`; unsupported conditions reject with `ENOTSUP`. With `auto-simulate`, unconditional directory `stat("dir/")` (and `exists`) may resolve via listing on backends without native directory stat. |
 | `exists(path)` | `Promise<boolean>` | Whether `path` exists. |
 | `list(path, options?)` | `Promise<Entry[]>` | `options`: `{ recursive?, limit?, startAfter? }`. Collects entries across pages before truncating to `limit`; `limit: 0` rejects with `ERR_OUT_OF_RANGE`. |
-| `delete(path, options?)` | `Promise<void>` | Deletes an object or directory. `options`: `{ recursive?, version?, ifMatch? }` via OpenDAL `delete_with`; unsupported options reject with `ENOTSUP`. Use `{ recursive: true }` with a trailing `/` for directory prefixes (without `/`, `memory` also matches sibling prefixes like `ab/`); conditions apply per matched entry and deletion is not atomic. |
+| `delete(path, options?)` | `Promise<void>` | Deletes an object or directory. `options`: `{ recursive?, version?, ifMatch? }` via OpenDAL `delete_with`; unsupported options reject with `ENOTSUP`. Use `{ recursive: true }` with a trailing `/` for directory prefixes (without `/`, `memory` also matches sibling prefixes like `ab/`). Deletion is not atomic. Recursive conditions are not a portable descendant guard: simulated recursion checks each matched item, while native recursive backends such as WebDAV can issue one conditional collection DELETE and delete modified children when the collection ETag matches. |
 | `deleteMany(paths)` | `Promise<void>` | Deletes multiple paths via OpenDAL `delete_iter` / `Deleter` (backend batch deletion where supported). No per-item options/conditions; not atomic, so errors can leave earlier paths or part of a batch deleted with no rollback. |
 | `createDir(path)` | `Promise<void>` | Creates directory marker (appends trailing `/` if missing). |
 | `copy(from, to, options?)` | `Promise<void>` | Server-side copy (check `capabilities().copy`). `options`: `{ ifNotExists?, ifMatch?, ifNoneMatch?, signal? }`; unsupported conditions reject with `ENOTSUP`. |
@@ -74,7 +74,7 @@ Matches `nsh-api/types/nsh-opendal.d.ts` and crate-root Rust exports.
 - **`CopyOptions`**: `{ ifNotExists?, ifMatch?, ifNoneMatch?, signal? }`
 - **`StatOptions`**: `{ version?, ifMatch?, ifNoneMatch?, signal? }`
 
-`DeleteOptions` recursive deletion should use a trailing `/` for directory prefixes: without it prefix-based services such as `memory` also match sibling prefixes (`"a"` matches `"ab/"`). Conditions apply to each matched entry, and `delete`/`deleteMany` are not transactional.
+`DeleteOptions` recursive deletion should use a trailing `/` for directory prefixes: without it prefix-based services such as `memory` also match sibling prefixes (`"a"` matches `"ab/"`). `delete`/`deleteMany` are not transactional. Conditions with `recursive` are not a portable guard for descendants: simulated recursion forwards them per matched item (partial failure possible), while native recursive backends such as WebDAV can apply one conditional DELETE to the collection, so a matching collection ETag does not protect modified children. Delete individual objects with conditions when each child must be checked.
 
 ### Cooperative cancellation
 

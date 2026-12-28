@@ -24,7 +24,10 @@ use nsh_core::element::{
 #[derive(Default)]
 struct CancelState {
     aborted: AtomicBool,
-    wakers: Mutex<Vec<Waker>>,
+    // Each AbortSignal drives one operation future and therefore has a single
+    // `Aborted` waiter. NSH creates a new waker on every poll, so retain only
+    // the latest waker instead of accumulating stale ones.
+    waker: Mutex<Option<Waker>>,
 }
 
 impl CancelState {
@@ -34,9 +37,13 @@ impl CancelState {
 
     fn abort(&self) {
         if !self.aborted.swap(true, Ordering::AcqRel) {
-            let wakers =
-                std::mem::take(&mut *self.wakers.lock().unwrap_or_else(|err| err.into_inner()));
-            for waker in wakers {
+            let waker = self
+                .waker
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .take();
+            // Wake while holding no lock.
+            if let Some(waker) = waker {
                 waker.wake();
             }
         }
@@ -52,13 +59,22 @@ impl Future for Aborted {
         if self.0.is_aborted() {
             return Poll::Ready(());
         }
-        let mut wakers = self.0.wakers.lock().unwrap_or_else(|err| err.into_inner());
-        if self.0.is_aborted() {
-            return Poll::Ready(());
-        }
-        if !wakers.iter().any(|waker| waker.will_wake(cx.waker())) {
-            wakers.push(cx.waker().clone());
-        }
+        let replaced = {
+            let mut waker = self.0.waker.lock().unwrap_or_else(|err| err.into_inner());
+            if self.0.is_aborted() {
+                return Poll::Ready(());
+            }
+            if waker
+                .as_ref()
+                .is_some_and(|current| current.will_wake(cx.waker()))
+            {
+                return Poll::Pending;
+            }
+            waker.replace(cx.waker().clone())
+        };
+        // Dropping the previous waker outside the lock is safe for wakers
+        // whose drop re-enters cancellation state.
+        drop(replaced);
         Poll::Pending
     }
 }
@@ -233,6 +249,30 @@ mod tests {
         }
     }
 
+    struct ReentryWake {
+        state: Arc<CancelState>,
+        woken: AtomicUsize,
+        lock_free: AtomicBool,
+    }
+
+    impl ReentryWake {
+        fn note(&self) {
+            self.woken.fetch_add(1, Ordering::SeqCst);
+            self.lock_free
+                .store(self.state.waker.try_lock().is_ok(), Ordering::SeqCst);
+        }
+    }
+
+    impl Wake for ReentryWake {
+        fn wake(self: Arc<Self>) {
+            self.note();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.note();
+        }
+    }
+
     #[derive(Default)]
     struct WorkState {
         started: AtomicBool,
@@ -355,5 +395,80 @@ mod tests {
         assert!(work.started.load(Ordering::SeqCst));
         assert!(work.progressed.load(Ordering::SeqCst));
         assert!(work.wrote.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn distinct_wakers_replace_previous_and_wake_outside_lock() {
+        let state = Arc::new(CancelState::default());
+        let signal = AbortSignal {
+            state: state.clone(),
+            detach: None,
+        };
+        let mut wait = pin!(signal.wait());
+        let old = Arc::new(TrackingWake::default());
+        let latest = Arc::new(ReentryWake {
+            state: state.clone(),
+            woken: AtomicUsize::new(0),
+            lock_free: AtomicBool::new(false),
+        });
+        let old_waker = Waker::from(old.clone());
+        let latest_waker = Waker::from(latest.clone());
+        let mut old_cx = Context::from_waker(&old_waker);
+        let mut latest_cx = Context::from_waker(&latest_waker);
+
+        assert!(wait.as_mut().poll(&mut old_cx).is_pending());
+        assert!(wait.as_mut().poll(&mut latest_cx).is_pending());
+        state.abort();
+        assert_eq!(
+            old.0.load(Ordering::SeqCst),
+            0,
+            "replaced distinct waker must not be woken"
+        );
+        assert_eq!(latest.woken.load(Ordering::SeqCst), 1);
+        assert!(
+            latest.lock_free.load(Ordering::SeqCst),
+            "abort must wake outside the state lock"
+        );
+    }
+
+    #[test]
+    fn cancellation_uses_latest_waker_across_polls() {
+        let cancel = Arc::new(CancelState::default());
+        let signal = AbortSignal {
+            state: cancel.clone(),
+            detach: None,
+        };
+        let work = Arc::new(WorkState::default());
+        let mut future = pin!(with_signal(
+            Some(signal),
+            StepWork {
+                state: work.clone()
+            }
+        ));
+        let first = Arc::new(TrackingWake::default());
+        let second = Arc::new(ReentryWake {
+            state: cancel.clone(),
+            woken: AtomicUsize::new(0),
+            lock_free: AtomicBool::new(false),
+        });
+        let first_waker = Waker::from(first.clone());
+        let second_waker = Waker::from(second.clone());
+        let mut first_cx = Context::from_waker(&first_waker);
+        let mut second_cx = Context::from_waker(&second_waker);
+
+        assert!(future.as_mut().poll(&mut first_cx).is_pending());
+        assert!(future.as_mut().poll(&mut second_cx).is_pending());
+        cancel.abort();
+        assert_eq!(first.0.load(Ordering::SeqCst), 0);
+        assert_eq!(second.woken.load(Ordering::SeqCst), 1);
+        assert!(second.lock_free.load(Ordering::SeqCst));
+
+        work.ready.store(true, Ordering::SeqCst);
+        match future.as_mut().poll(&mut second_cx) {
+            Poll::Ready(Err(err)) => assert_eq!(err.code(), Some("ABORT_ERR")),
+            other => panic!("expected ABORT_ERR, got {other:?}"),
+        }
+        assert!(!work.progressed.load(Ordering::SeqCst));
+        assert!(!work.wrote.load(Ordering::SeqCst));
     }
 }

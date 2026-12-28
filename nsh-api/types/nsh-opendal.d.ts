@@ -12,13 +12,13 @@ export interface CopyOptions {
   signal?: AbortSignal | null;
 }
 
-/** Options for `Storage.delete`. Deletion is not transactional: conditions apply to each targeted entry and a later failure can leave earlier deletions applied. */
+/** Options for `Storage.delete`. Deletion is not transactional. Conditions combined with `recursive` are not a portable guard for descendants: OpenDAL's simulated recursion forwards them to each matched item (so a later failure can leave earlier deletions applied), while a backend with native recursive delete can issue one conditional DELETE for the collection/prefix (for example WebDAV), where a matching collection ETag does not protect modified children. Delete individual objects with conditions when each child must be checked. */
 export interface DeleteOptions {
-  /** Delete `path` and all entries under it via OpenDAL `delete_with`. Requires backend support (`ENOTSUP` otherwise). Use a trailing `/` when targeting a directory: without it, prefix-based services such as `memory` also match sibling prefixes (`"a"` also matches `"ab/"`). */
+  /** Delete `path` and all entries under it via OpenDAL `delete_with`. Requires backend support (`ENOTSUP` otherwise). Use a trailing `/` when targeting a directory: without it, prefix-based services such as `memory` also match sibling prefixes (`"a"` also matches `"ab/"`). Conditions with `recursive` do not protect descendants on native recursive backends. */
   recursive?: boolean | null;
-  /** Delete this stored version instead of the current object. Requires a backend that supports versioned deletes. */
+  /** Delete this stored version instead of the current object. Requires a backend that supports versioned deletes. With `recursive`, it is not a portable per-descendant guard on native recursive backends. */
   version?: string | null;
-  /** Delete only when the current ETag matches. Requires a backend that supports conditional deletes. With recursive deletion this condition is checked per matched entry, so a later mismatch can leave earlier deletions applied. */
+  /** Delete only when the current ETag matches. Requires a backend that supports conditional deletes. With `recursive`, simulated recursion checks each matched item, while native recursive backends such as WebDAV can send one conditional DELETE on the collection, so modified children may still be deleted when the collection ETag matches. */
   ifMatch?: string | null;
 }
 
@@ -191,7 +191,7 @@ export declare class Storage {
   exists(path: string): Promise<boolean>;
   /** Lists entries under `path`. Pass `{ recursive: true }` for all descendants; `startAfter` is forwarded where supported by the backend with no universal ordering guarantee. */
   list(path: string, options?: ListOptions | null): Promise<(Entry)[]>;
-  /** Deletes an object or directory at `path`, optionally recursively or with version and ETag conditions. Unsupported options reject with `ENOTSUP`. Use a trailing `/` for directory prefixes; deletion is not transactional and can partially apply before a failure. */
+  /** Deletes an object or directory at `path`, optionally recursively or with version and ETag conditions. Unsupported options reject with `ENOTSUP`. Use a trailing `/` for directory prefixes; deletion is not transactional and can partially apply before a failure. Recursive conditions are not a portable guard for descendants: simulated recursion checks each matched item, while native recursive backends (such as WebDAV) can apply one conditional DELETE to the collection. */
   delete(path: string, options?: DeleteOptions | null): Promise<void>;
   /** Deletes multiple paths using OpenDAL `delete_iter` / `Deleter`, which uses backend batch deletion where supported. Paths carry no per-item options or conditions, and deletion is not atomic: an error can leave earlier paths deleted, or a backend batch partially applied, with no rollback. */
   deleteMany(paths: (string)[]): Promise<void>;

@@ -103,8 +103,13 @@ pub struct ListOptions {
 
 /// Options for `Storage.delete`.
 ///
-/// Deletion is not transactional: conditions apply to each targeted entry and
-/// a later failure can leave earlier deletions applied.
+/// Deletion is not transactional. Conditions combined with `recursive` are
+/// not a portable guard for descendants: OpenDAL's simulated recursion
+/// forwards them to each matched item (so a later failure can leave earlier
+/// deletions applied), while a backend with native recursive delete can issue
+/// one conditional DELETE for the collection/prefix (for example WebDAV),
+/// where a matching collection ETag does not protect modified children.
+/// Delete individual objects with conditions when each child must be checked.
 #[derive(Debug, Clone, Default, PartialEq, JsObject)]
 #[prop(exact)]
 pub struct DeleteOptions {
@@ -112,14 +117,18 @@ pub struct DeleteOptions {
     /// Requires backend support (`ENOTSUP` otherwise). Use a trailing `/` when
     /// targeting a directory: without it, prefix-based services such as
     /// `memory` also match sibling prefixes (`"a"` also matches `"ab/"`).
+    /// Conditions with `recursive` do not protect descendants on native
+    /// recursive backends.
     pub recursive: Option<bool>,
     /// Delete this stored version instead of the current object. Requires a
-    /// backend that supports versioned deletes.
+    /// backend that supports versioned deletes. With `recursive`, it is not a
+    /// portable per-descendant guard on native recursive backends.
     pub version: Option<String>,
     /// Delete only when the current ETag matches. Requires a backend that
-    /// supports conditional deletes. With recursive deletion this condition
-    /// is checked per matched entry, so a later mismatch can leave earlier
-    /// deletions applied.
+    /// supports conditional deletes. With `recursive`, simulated recursion
+    /// checks each matched item, while native recursive backends such as
+    /// WebDAV can send one conditional DELETE on the collection, so modified
+    /// children may still be deleted when the collection ETag matches.
     pub if_match: Option<String>,
 }
 
@@ -433,7 +442,10 @@ impl Storage {
     /// Deletes an object or directory at `path`, optionally recursively or
     /// with version and ETag conditions. Unsupported options reject with
     /// `ENOTSUP`. Use a trailing `/` for directory prefixes; deletion is not
-    /// transactional and can partially apply before a failure.
+    /// transactional and can partially apply before a failure. Recursive
+    /// conditions are not a portable guard for descendants: simulated
+    /// recursion checks each matched item, while native recursive backends
+    /// (such as WebDAV) can apply one conditional DELETE to the collection.
     pub fn delete(
         &self,
         path: String,

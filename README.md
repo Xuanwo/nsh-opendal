@@ -147,7 +147,7 @@ try {
 
 Use `deleteMany(paths)` to remove several keys through OpenDAL's `delete_iter` (which uses backend batch deletion where supported). Paths carry no per-item options or conditions, and deletion is not atomic: an error can leave earlier paths deleted (or part of a backend batch applied) with no rollback. `delete(path, options)` forwards `recursive`, `version`, and `ifMatch` to OpenDAL's `delete_with`; options the backend does not support reject with `ENOTSUP`. The older `removeAll(path)` method is removed; use `delete(path, { recursive: true })` for recursive deletion.
 
-Use a trailing `/` when deleting a directory prefix. Without it, prefix-based services such as `memory` also match sibling prefixes (`delete("a", { recursive: true })` also removes `ab/...`). Delete conditions are evaluated per matched entry, and recursive deletion is not transactional: a later failure can leave earlier entries deleted.
+Use a trailing `/` when deleting a directory prefix. Without it, prefix-based services such as `memory` also match sibling prefixes (`delete("a", { recursive: true })` also removes `ab/...`). Recursive deletion is not transactional, and conditions with `recursive` are not a portable guard for descendants: OpenDAL's simulated recursion forwards conditions to each matched item (a later failure leaves earlier deletions applied), while a backend with native recursive delete can issue one conditional DELETE on the collection. For example, WebDAV applies the collection's `If-Match` to a single collection DELETE, so a matching collection ETag does not protect modified children. Delete individual objects with conditions when child-level checks are required.
 
 ```tsx
 await store.deleteMany(["tmp/a.txt", "tmp/b.txt"]);
@@ -355,6 +355,7 @@ This repository ships an agent skill in [`skills/nsh-opendal/`](skills/nsh-opend
 
 - **TSX**: `removeAll(path)` is removed; use `delete(path, { recursive: true })`. Existing `delete(path)`, `stat(path)`, `copy(from, to)`, and `presignRead(path, expiresSecs)` calls keep working; the new options argument is optional. `deleteMany(paths)`, conditional options, presign response overrides, and `signal` cancellation are new in 0.0.3.
 - **Rust**: `Storage::remove_all` is removed; use `Storage::delete(path, Some(DeleteOptions { recursive: Some(true), ..Default::default() }))`. `Storage::{delete, stat, copy, presign_read}` now take an explicit trailing `Option<...>` options argument; pass `None` for the previous behavior, or use the re-exported `opendal::Operator` directly. `Storage::delete_many(paths)` is new.
+- **Recursive delete limits**: do not use `delete(path, { recursive: true, ifMatch })` or a version as a guard for children. Simulated recursion checks conditions per matched item and can partially delete; native recursive backends such as WebDAV can send one conditional DELETE for the collection, so a matching collection ETag does not prevent deletion of modified children. Use trailing `/`, and delete individual objects with conditions when each child needs protection.
 
 ## License
 
