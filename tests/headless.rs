@@ -1090,6 +1090,26 @@ fn js_open_r2_accepts_valid_configuration() {
             if (!signed.url.includes("example-r2-access-key")) {
               throw new Error("unexpected presigned url: " + signed.url);
             }
+
+            const contentType = "application/pdf";
+            const disposition = 'attachment; filename="report.pdf"';
+            const cacheControl = "private, max-age=60";
+            const signedWithOverrides = await store.presignRead("hello.txt", 60, {
+              overrideContentType: contentType,
+              overrideContentDisposition: disposition,
+              overrideCacheControl: cacheControl,
+            });
+            // OpenDAL's percent_encode_path mirrors encodeURIComponent but keeps `/`.
+            const encoded = (value) => encodeURIComponent(value).replace(/%2F/g, "/");
+            for (const [name, value] of [
+              ["response-content-type", contentType],
+              ["response-content-disposition", disposition],
+              ["response-cache-control", cacheControl],
+            ]) {
+              if (!signedWithOverrides.url.includes(name + "=" + encoded(value))) {
+                throw new Error("missing " + name + " in " + signedWithOverrides.url);
+              }
+            }
             store.dispose();
             status.set("ok");
           } catch (err) {
