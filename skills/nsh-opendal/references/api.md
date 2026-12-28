@@ -1,0 +1,85 @@
+# API Reference
+
+Matches `nsh-api/types/nsh-opendal.d.ts` and crate-root Rust exports.
+
+## TSX Module: `"nsh-opendal"`
+
+### `OpenDAL`
+
+| Method | Signature | Notes |
+|---|---|---|
+| `availableServices` | `() => string[]` | Compiled-in OpenDAL service scheme names. |
+| `open` | `(scheme: string, config?: Record<string, string> \| null) => Storage` | Delegates to `opendal::Operator::via_iter`. Throws `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` if scheme is not enabled. |
+| `named` | `(name: string) => Storage` | Opens a Rust-registered operator (engine-scoped `NamedOperators` if configured, else global `register_named`). Throws `ENOENT` if missing. |
+
+### `Storage`
+
+| Member | Signature | Notes |
+|---|---|---|
+| `scheme` (getter) | `string` | Active scheme name (e.g. `"s3"`, `"r2"`, `"memory"`). |
+| `root` (getter) | `string` | Operator root path. |
+| `capabilities()` | `() => StorageCapabilities` | Runtime feature flags (`read`, `write`, `writeCanMulti`, `delete`, `list`, `stat`, `copy`, `rename`, `createDir`, `presignRead`, `presignWrite`). |
+| `read(path, options?)` | `Promise<Uint8Array>` | Explicit `length` stops cleanly at EOF; `length: 0` returns empty bytes. |
+| `readText(path, options?)` | `Promise<string>` | UTF-8 text; invalid UTF-8 rejects with `EILSEQ`. |
+| `write(path, data, options?)` | `Promise<void>` | Creates or replaces object. |
+| `writeText(path, text, options?)` | `Promise<void>` | UTF-8 write helper. |
+| `stat(path)` | `Promise<Stat>` | `mode`, `isFile`, `isDir`, `contentLength`, optional `contentType`, `etag`, `lastModifiedMs`, `version`. |
+| `exists(path)` | `Promise<boolean>` | Whether `path` exists. |
+| `list(path, options?)` | `Promise<Entry[]>` | `options`: `{ recursive?, limit?, startAfter? }`. `limit: 0` rejects with `ERR_OUT_OF_RANGE`. |
+| `delete(path)` | `Promise<void>` | Deletes a single object or empty directory. |
+| `removeAll(path)` | `Promise<void>` | Recursively removes `path` and descendants. |
+| `createDir(path)` | `Promise<void>` | Creates directory marker (appends trailing `/` if missing). |
+| `copy(from, to)` | `Promise<void>` | Server-side copy (check `capabilities().copy`). |
+| `rename(from, to)` | `Promise<void>` | Server-side rename (check `capabilities().rename`). |
+| `presignRead(path, expiresSecs)` | `Promise<PresignedRequest>` | `{ method, url, headers }`; `expiresSecs` must be `> 0`. |
+| `presignWrite(path, expiresSecs)` | `Promise<PresignedRequest>` | `{ method, url, headers }`; `expiresSecs` must be `> 0`. |
+| `openReader(path, options?)` | `Promise<StorageReader>` | Streaming chunk reader. |
+| `openWriter(path, options?)` | `Promise<StorageWriter>` | Streaming chunk writer. |
+| `dispose()` / `[Symbol.dispose]()` | `void` | Frees the Rust handle immediately. |
+
+### `StorageReader`
+
+- `next(): Promise<Uint8Array | null>` — Returns next chunk or `null` at EOF / after `close()`. Concurrent `next()` rejects immediately with `TypeError`.
+- `close(): Promise<void>` — Releases the underlying stream.
+- `dispose()` / `[Symbol.dispose]()`
+
+### `StorageWriter`
+
+- `write(data: Uint8Array): Promise<void>`
+- `writeText(text: string): Promise<void>`
+- `close(): Promise<void>` — Commits upload. If `close()` fails or is cancelled, further `write()`/`close()` calls reject until `abort()` succeeds.
+- `abort(): Promise<void>` — Discards uncommitted multipart upload; retryable on failure.
+- `dispose()` / `[Symbol.dispose]()` — Dropping an unclosed writer starts a best-effort background `abort()` if opened on a Tokio runtime.
+
+### Option types
+
+- **`ReadOptions`**: `{ offset?, length?, ifMatch?, ifNoneMatch?, version? }`
+- **`WriteOptions`**: `{ contentType?, cacheControl?, contentDisposition?, ifNotExists?, ifMatch? }`
+- **`ListOptions`**: `{ recursive?, limit?, startAfter? }`
+
+## Error codes
+
+All OpenDAL errors reject with `Error & { code, syscall, path? }`:
+
+| Code | Meaning |
+|---|---|
+| `ENOENT` | Object or named operator not found |
+| `EACCES` | Permission denied by storage backend |
+| `EEXIST` | Object already exists (`AlreadyExists`) |
+| `EISDIR` / `ENOTDIR` | Entry type mismatch |
+| `ENOTSUP` | Unsupported backend operation |
+| `EINVAL` | Invalid config, same-file operation, or closed/blocked writer |
+| `EAGAIN` | Condition not matched (`ifNotExists` / `ifMatch`) or rate limited |
+| `EILSEQ` | Invalid UTF-8 in `readText` |
+| `ERR_OUT_OF_RANGE` | Range overflow, `limit: 0`, or `expiresSecs: 0` |
+| `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` | Service feature not enabled at compile time |
+| `EIO` | Other backend or transport failure |
+
+## Rust exports (`nsh_opendal`)
+
+- `nsh_opendal::opendal` — Re-export of `opendal 0.60`.
+- `Storage::from_operator(op)` / `storage.operator()` — Convert between `opendal::Operator` and JS-exposed `Storage`.
+- `register_named(name, op)` / `unregister_named(name)` / `named_operator(name)` — Process-wide named operators.
+- `NamedOperators` — Engine-scoped registry (`EngineContext::default().with(named)`).
+- `available_services()` / `is_service_available(scheme)` — Compiled service discovery.
+- `nsh_opendal::updater::{UpdaterRouter, install_updater_transport}` (`updater` feature) — Private object-storage transport for `nsh/updater`.

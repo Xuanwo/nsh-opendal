@@ -1,0 +1,172 @@
+---
+name: nsh-opendal
+description: 'Cloud and object storage in Native Shell (NSH) apps with the nsh-opendal nshm (Apache OpenDAL 0.60 for NSH 0.11): S3, Cloudflare R2, MinIO, Aliyun OSS, GCS, Azure Blob, WebDAV, HTTP, Google Drive, Dropbox, OneDrive, GitHub, local fs, and memory. Use when nsh.json "dependencies" or Cargo.toml includes nsh-opendal, when code imports from "nsh-opendal", or when adding cloud/object storage or private object-storage OTA updates to an NSH app.'
+---
+
+# nsh-opendal
+
+Thin [Apache OpenDAL](https://opendal.apache.org) binding for Native Shell (NSH) apps. Works from TSX, mixed TSX+Rust, and pure Rust apps on NSH 0.11 (OpenDAL 0.60). Works alongside the `nsh` skill.
+
+Resolve `references/` paths relative to this skill's directory. Never invent OpenDAL config keys or method names: check [references/services.md](references/services.md) and [references/api.md](references/api.md) first.
+
+## Detect and install
+
+- **Already installed**: `nsh.json` `"dependencies"` or `Cargo.toml` lists `nsh-opendal`, or code imports from `"nsh-opendal"` / `use nsh_opendal::…`.
+- **Install** (always enable the backend features the app needs; only `memory` is enabled by default):
+
+```sh
+nsh add nsh-opendal --features s3
+nsh add nsh-opendal --features s3,r2,webdav
+nsh add github:native-shell/nsh-opendal --features s3
+```
+
+In `nsh.json`, features are recorded under `"dependencies"`:
+
+```json
+{
+  "dependencies": {
+    "nsh-opendal": { "version": "^0.0.2", "features": ["s3", "r2"] }
+  }
+}
+```
+
+- **Targets**: HTTP-backed services use OpenDAL's native `reqwest` + Tokio runtime. For apps that also build `--target web`, either scope `nsh-opendal` to native targets in `nsh.json` (`"targets": ["macos", "windows", "linux", "ios", "android"]`) with a `"resolve": { "alias": { "nsh-opendal": "./src/storage-web.ts" } }` shim, or verify your chosen features on `wasm32-unknown-unknown`.
+- **JS crypto compatibility**: `s3`, `r2`, and `oss` use `reqsign`'s default HMAC signer and resolve cleanly with NSH's default `js` feature. `gcs`, `gdrive`, and `azblob` pull `opendal/reqsign-rustcrypto` (`rsa 0.10.0`), which currently conflicts with `nsh-js`'s `crypto` feature (`rsa 0.10.0-rc.19`).
+
+## Choose `OpenDAL.open` vs `OpenDAL.named`
+
+| Pattern | Use when |
+|---|---|
+| `OpenDAL.open(scheme, config)` | User-entered connection profiles (bucket browsers, BYO-storage sync, WebDAV/S3 settings), local `memory` tests, or quick prototypes. |
+| `OpenDAL.named(name)` + Rust `register_named` / `NamedOperators` | App-owned credentials that must stay out of JS bundles, custom OpenDAL layers (`RetryLayer`, `TimeoutLayer`, `LoggingLayer`), or multi-engine isolation. |
+| `nsh_opendal::opendal` directly | Pure Rust NSH apps or Rust `ext/` crates that do not need the JS class wrapper. |
+| `UpdaterRouter` (`updater` feature) | Serving NSH OTA / extension updates from a private S3/R2/OSS bucket through `nsh/updater`. |
+
+## Quick recipes
+
+### 1. Open and read/write from TSX
+
+```tsx
+import { OpenDAL } from "nsh-opendal";
+
+const store = OpenDAL.open("s3", {
+  bucket: "my-bucket",
+  region: "us-east-1",
+  endpoint: "https://s3.us-east-1.amazonaws.com",
+  access_key_id: ak,
+  secret_access_key: sk,
+});
+
+await store.writeText("notes/hello.txt", "hello");
+const text = await store.readText("notes/hello.txt");
+const entries = await store.list("notes/", { limit: 100 });
+store.dispose();
+```
+
+Check [references/services.md](references/services.md) for exact config keys (`r2`, MinIO/path-style S3, `oss`, `webdav`, `fs`, etc.). Remember: `OpenDAL.open` forwards `config` directly to `opendal::Operator::via_iter`, so config values are always strings (booleans as `"true"` / `"false"`).
+
+### 2. Stream large objects
+
+Use `openReader` / `openWriter` instead of buffering large files in `read()` / `write()`. Check `store.capabilities().writeCanMulti` before writing multiple chunks (backends using one-shot writers, such as `webdav`, reject a second `writer.write()` call with `ENOTSUP`; use a single `store.write()` call there):
+
+```tsx
+if (store.capabilities().writeCanMulti) {
+  const writer = await store.openWriter("backups/archive.tar");
+  try {
+    for (const chunk of chunks) {
+      await writer.write(chunk);
+    }
+    await writer.close();
+  } catch (err) {
+    await writer.abort();
+    throw err;
+  } finally {
+    writer.dispose();
+  }
+} else {
+  await store.write("backups/archive.tar", singleBuffer);
+}
+
+const reader = await store.openReader("backups/archive.tar");
+try {
+  for (;;) {
+    const chunk = await reader.next();
+    if (chunk === null) break;
+    // process Uint8Array chunk
+  }
+} finally {
+  await reader.close();
+  reader.dispose();
+}
+```
+
+### 3. Render private images in `<Image>`
+
+Check `capabilities().presignRead` first — `presignRead` throws `ENOTSUP` on backends like `webdav`, `github`, `dropbox`, or `fs`:
+
+```tsx
+if (store.capabilities().presignRead) {
+  const { url } = await store.presignRead("avatars/alice.png", 300);
+  // <Image src={url} />
+} else {
+  const bytes = await store.read("avatars/alice.png");
+  const blobUrl = URL.createObjectURL(new Blob([bytes], { type: "image/png" }));
+  // <Image src={blobUrl} /> — call URL.revokeObjectURL(blobUrl) on cleanup
+}
+```
+
+### 4. Host-managed credentials in Rust (`NamedOperators`)
+
+```rust
+use nsh_core::element::EngineContext;
+use nsh_opendal::{NamedOperators, opendal};
+
+opendal::install_default();
+let op = opendal::Operator::via_iter(
+    "r2",
+    [
+        ("bucket", "app-assets"),
+        ("account_id", account_id),
+        ("access_key_id", ak),
+        ("secret_access_key", sk),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), v.into())),
+)?;
+
+// Single-engine app: nsh_opendal::register_named("assets", op);
+// Multi-engine app: inject per-engine scope via EngineConfig::context
+let named = NamedOperators::new();
+named.register("assets", op);
+let context = EngineContext::default().with(named);
+```
+
+When an engine has a `NamedOperators` in its context, `OpenDAL.named()` reads only that scope and never falls back to the process-wide table.
+
+### 5. Private OTA updates (`updater` feature)
+
+Enable `features = ["s3", "updater"]`, then install `UpdaterRouter` once inside `Registry::setup`:
+
+```rust
+use nsh_opendal::updater::UpdaterRouter;
+
+UpdaterRouter::new()
+    .route("https://updates.example.com/releases/", op, "releases/")?
+    .install();
+```
+
+## Sharp edges and rules
+
+- **Always enable the service feature**: calling `OpenDAL.open("s3", ...)` without `"s3"` in `features` throws `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. Check `OpenDAL.availableServices()` when supporting user-selected backends.
+- **No hidden quotas or sandbox interception**: `nsh-opendal` is a thin binding. Do not expect it to enforce NSH `capabilities.network` / `capabilities.fs` or 64 MiB read caps. If you need retries, timeouts, or concurrency limits, add OpenDAL layers on a Rust-constructed `Operator` and expose it via `OpenDAL.named()`.
+- **Dispose handles**: call `storage.dispose()`, `reader.dispose()`, and `writer.dispose()` when finished (or use `using`) instead of waiting for GC.
+- **Never overlap `reader.next()`**: concurrent `next()` calls on the same `StorageReader` immediately reject with `TypeError`.
+- **Abort after failed `writer.close()`**: a failed or cancelled `close()` blocks further `write()`/`close()` calls until `abort()` succeeds; `abort()` can be retried.
+- **`list` options (`limit`, `startAfter`)**: `startAfter` is forwarded to backends that support it, but OpenDAL does not provide a universal sorted order across entries (for example, S3/R2/OSS/GCS group directories and files separately within a page, and `azblob`, `webdav`, `gdrive`, `dropbox`, and `github` reject `startAfter` with `ENOTSUP`), and `list()` collects entries before truncating to `limit`. Do not treat the last entry's `path` as a generic pagination cursor.
+- **Check capabilities before optional ops**: `writeCanMulti`, `copy`, `rename`, `createDir`, `presignRead`, and `presignWrite` vary by backend (`memory` rejects `copy` with `ENOTSUP`, and `webdav` uses a one-shot writer so multi-chunk `writer.write()` rejects with `ENOTSUP`).
+- **Keep `nsh-api/` in sync when modifying the crate itself**: CI runs `nsh compat check --features memory`.
+
+## References
+
+- [references/services.md](references/services.md) — Cargo features, exact OpenDAL 0.60 config keys, S3/R2/MinIO/OSS/WebDAV recipes, and capability matrix.
+- [references/api.md](references/api.md) — Complete TSX & Rust API summary and error code table.
