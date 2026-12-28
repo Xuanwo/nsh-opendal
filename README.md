@@ -87,7 +87,7 @@ See [skills/nsh-opendal/references/services.md](skills/nsh-opendal/references/se
 
 ### Stream large objects
 
-Use `openWriter` and `openReader` to avoid buffering large files in memory:
+Use `openWriter` and `openReader` to avoid buffering large files in memory. Check `store.capabilities().writeCanMulti` before writing multiple chunks (backends such as WebDAV use one-shot writers and reject a second `write()` call with `ENOTSUP`; fall back to a single `store.write()` call there):
 
 ```tsx
 const writer = await store.openWriter("logs/session.log");
@@ -138,10 +138,15 @@ To keep cloud secrets out of JavaScript or attach custom OpenDAL layers (`RetryL
 use nsh_opendal::{opendal, register_named};
 
 opendal::install_default();
-let op = opendal::Operator::via_iter("s3", [
-    ("bucket", "my-bucket"),
-    ("region", "us-east-1"),
-])?;
+let op = opendal::Operator::via_iter(
+    "s3",
+    [
+        ("bucket", "my-bucket"),
+        ("region", "us-east-1"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), v.into())),
+)?;
 register_named("uploads", op);
 ```
 
@@ -241,11 +246,11 @@ OpenDAL failures reject with an `Error` carrying Node/NSH-style `code`, `syscall
 |---|---|
 | `ENOENT` | Object or named operator not found |
 | `EACCES` | Permission denied by storage backend |
-| `EEXIST` | Target already exists (`ifNotExists: true`) |
+| `EEXIST` | Target already exists (`AlreadyExists`) |
 | `EISDIR` / `ENOTDIR` | Entry type mismatch |
 | `ENOTSUP` | Operation not supported by the selected backend |
 | `EINVAL` | Invalid configuration, same-file operation, or closed writer |
-| `EAGAIN` | Precondition failed (`If-Match`) or rate limited |
+| `EAGAIN` | Condition not matched (`ifNotExists` / `ifMatch`) or rate limited |
 | `EILSEQ` | Invalid UTF-8 in `readText` |
 | `ERR_OUT_OF_RANGE` | Invalid range, zero `limit`, or zero `expiresSecs` |
 | `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` | Requested scheme was not enabled at compile time |

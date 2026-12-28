@@ -22,7 +22,7 @@ export interface ListOptions {
   recursive?: boolean | null;
   /** Maximum number of entries to return. */
   limit?: number | null;
-  /** Return entries lexicographically after this key (pass the last entry's `path` from a previous `list()` call to paginate). */
+  /** Return entries after this key on backends that support ordered `start_after` listing (for example `s3`, `r2`, `oss`, `gcs`). */
   startAfter?: string | null;
 }
 
@@ -145,7 +145,7 @@ export declare class Storage {
   stat(path: string): Promise<Stat>;
   /** Returns whether `path` exists. */
   exists(path: string): Promise<boolean>;
-  /** Lists entries under `path`. Pass `{ limit, startAfter }` to paginate large prefixes, and `{ recursive: true }` for all descendants. */
+  /** Lists entries under `path`. Pass `{ recursive: true }` for all descendants, and `{ limit, startAfter }` on backends that support ordered `start_after` listing. */
   list(path: string, options?: ListOptions | null): Promise<(Entry)[]>;
   /** Deletes a single object or empty directory at `path`. */
   delete(path: string): Promise<void>;
@@ -163,7 +163,7 @@ export declare class Storage {
   presignWrite(path: string, expiresSecs: number): Promise<PresignedRequest>;
   /** Opens a streaming reader for `path` (reads chunks sequentially via `next()`). Prefer this over `read()` for large objects. */
   openReader(path: string, options?: ReadOptions | null): Promise<StorageReader>;
-  /** Opens a streaming writer for `path`. Call `write()` / `writeText()` followed by `close()` to commit, or `abort()` to cancel. Prefer this over `write()` for large uploads. */
+  /** Opens a streaming writer for `path`. Call `write()` / `writeText()` followed by `close()` to commit, or `abort()` to cancel. Check `capabilities().writeCanMulti` before streaming multiple chunks. */
   openWriter(path: string, options?: WriteOptions | null): Promise<StorageWriter>;
   /** Frees the Rust value now (else when the object is collected); the object throws after. */
   dispose(): void;

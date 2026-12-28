@@ -67,20 +67,24 @@ Check [references/services.md](references/services.md) for exact config keys (`r
 
 ### 2. Stream large objects
 
-Use `openReader` / `openWriter` instead of buffering large files in `read()` / `write()`:
+Use `openReader` / `openWriter` instead of buffering large files in `read()` / `write()`. Check `store.capabilities().writeCanMulti` before writing multiple chunks (backends using one-shot writers, such as `webdav`, reject a second `writer.write()` call with `ENOTSUP`; use a single `store.write()` call there):
 
 ```tsx
-const writer = await store.openWriter("backups/archive.tar");
-try {
-  for (const chunk of chunks) {
-    await writer.write(chunk);
+if (store.capabilities().writeCanMulti) {
+  const writer = await store.openWriter("backups/archive.tar");
+  try {
+    for (const chunk of chunks) {
+      await writer.write(chunk);
+    }
+    await writer.close();
+  } catch (err) {
+    await writer.abort();
+    throw err;
+  } finally {
+    writer.dispose();
   }
-  await writer.close();
-} catch (err) {
-  await writer.abort();
-  throw err;
-} finally {
-  writer.dispose();
+} else {
+  await store.write("backups/archive.tar", singleBuffer);
 }
 
 const reader = await store.openReader("backups/archive.tar");
@@ -118,12 +122,17 @@ use nsh_core::element::EngineContext;
 use nsh_opendal::{NamedOperators, opendal};
 
 opendal::install_default();
-let op = opendal::Operator::via_iter("r2", [
-    ("bucket", "app-assets"),
-    ("account_id", account_id),
-    ("access_key_id", ak),
-    ("secret_access_key", sk),
-])?;
+let op = opendal::Operator::via_iter(
+    "r2",
+    [
+        ("bucket", "app-assets"),
+        ("account_id", account_id),
+        ("access_key_id", ak),
+        ("secret_access_key", sk),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), v.into())),
+)?;
 
 // Single-engine app: nsh_opendal::register_named("assets", op);
 // Multi-engine app: inject per-engine scope via EngineConfig::context
@@ -153,8 +162,8 @@ UpdaterRouter::new()
 - **Dispose handles**: call `storage.dispose()`, `reader.dispose()`, and `writer.dispose()` when finished (or use `using`) instead of waiting for GC.
 - **Never overlap `reader.next()`**: concurrent `next()` calls on the same `StorageReader` immediately reject with `TypeError`.
 - **Abort after failed `writer.close()`**: a failed or cancelled `close()` blocks further `write()`/`close()` calls until `abort()` succeeds; `abort()` can be retried.
-- **Paginate large lists**: `list(path, { limit, startAfter })` returns an array; pass the last entry's `path` as `startAfter` to fetch the next page.
-- **Check capabilities before optional ops**: `copy`, `rename`, `createDir`, `presignRead`, and `presignWrite` vary by backend (`memory`, for example, does not support `copy` and rejects with `ENOTSUP`).
+- **Paginate large lists only where supported**: `list(path, { limit, startAfter })` returns an array; passing the last entry's `path` as `startAfter` only works on backends that support `start_after` with lexicographically ordered listing from page 1 (such as `s3`, `r2`, `oss`, `gcs`). `azblob` rejects `start_after`, `webdav` does not support it, and `fs` does not guarantee sorted order without a marker.
+- **Check capabilities before optional ops**: `writeCanMulti`, `copy`, `rename`, `createDir`, `presignRead`, and `presignWrite` vary by backend (`memory` rejects `copy` with `ENOTSUP`, and `webdav` uses a one-shot writer so multi-chunk `writer.write()` rejects with `ENOTSUP`).
 - **Keep `nsh-api/` in sync when modifying the crate itself**: CI runs `nsh compat check --features memory`.
 
 ## References

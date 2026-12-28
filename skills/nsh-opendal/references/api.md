@@ -65,11 +65,11 @@ All OpenDAL errors reject with `Error & { code, syscall, path? }`:
 |---|---|
 | `ENOENT` | Object or named operator not found |
 | `EACCES` | Permission denied by storage backend |
-| `EEXIST` | Object already exists (`ifNotExists: true`) |
+| `EEXIST` | Object already exists (`AlreadyExists`) |
 | `EISDIR` / `ENOTDIR` | Entry type mismatch |
 | `ENOTSUP` | Unsupported backend operation |
 | `EINVAL` | Invalid config, same-file operation, or closed/blocked writer |
-| `EAGAIN` | Condition failed (`If-Match`) or rate limited |
+| `EAGAIN` | Condition not matched (`ifNotExists` / `ifMatch`) or rate limited |
 | `EILSEQ` | Invalid UTF-8 in `readText` |
 | `ERR_OUT_OF_RANGE` | Range overflow, `limit: 0`, or `expiresSecs: 0` |
 | `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` | Service feature not enabled at compile time |

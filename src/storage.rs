@@ -94,8 +94,8 @@ pub struct ListOptions {
     pub recursive: Option<bool>,
     /// Maximum number of entries to return.
     pub limit: Option<u32>,
-    /// Return entries lexicographically after this key (pass the last entry's
-    /// `path` from a previous `list()` call to paginate).
+    /// Return entries after this key on backends that support ordered
+    /// `start_after` listing (for example `s3`, `r2`, `oss`, `gcs`).
     pub start_after: Option<String>,
 }
 
@@ -310,8 +310,9 @@ impl Storage {
         }))
     }
 
-    /// Lists entries under `path`. Pass `{ limit, startAfter }` to paginate
-    /// large prefixes, and `{ recursive: true }` for all descendants.
+    /// Lists entries under `path`. Pass `{ recursive: true }` for all
+    /// descendants, and `{ limit, startAfter }` on backends that support
+    /// ordered `start_after` listing.
     pub fn list(
         &self,
         path: String,
@@ -450,8 +451,8 @@ impl Storage {
     }
 
     /// Opens a streaming writer for `path`. Call `write()` / `writeText()`
-    /// followed by `close()` to commit, or `abort()` to cancel. Prefer this
-    /// over `write()` for large uploads.
+    /// followed by `close()` to commit, or `abort()` to cancel. Check
+    /// `capabilities().writeCanMulti` before streaming multiple chunks.
     pub fn open_writer(
         &self,
         path: String,

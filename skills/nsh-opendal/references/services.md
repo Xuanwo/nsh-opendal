@@ -101,7 +101,7 @@ OpenDAL.open("oss", {
 OpenDAL.open("gcs", {
   bucket: "my-bucket",
   // Supply one of:
-  credential: "<service-account-json>",
+  credential: "<base64-encoded-service-account-json>",
   // credential_path: "/path/to/key.json",
   // token: "<oauth-access-token>",
   // allow_anonymous: "true",
