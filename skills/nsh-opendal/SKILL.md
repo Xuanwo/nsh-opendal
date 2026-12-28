@@ -25,7 +25,7 @@ In `nsh.json`, features are recorded under `"dependencies"`:
 ```json
 {
   "dependencies": {
-    "nsh-opendal": { "version": "^0.0.2", "features": ["s3", "r2"] }
+    "nsh-opendal": { "version": "^0.0.3", "features": ["s3", "r2"] }
   }
 }
 ```
@@ -65,7 +65,7 @@ store.dispose();
 
 Check [references/services.md](references/services.md) for exact config keys (`r2`, MinIO/path-style S3, `oss`, `webdav`, `fs`, etc.). Remember: `OpenDAL.open` forwards `config` directly to `opendal::Operator::via_iter`, so config values are always strings (booleans as `"true"` / `"false"`).
 
-### 2. Stream large objects
+### 2. Stream large objects and listings
 
 Use `openReader` / `openWriter` instead of buffering large files in `read()` / `write()`. Check `store.capabilities().writeCanMulti` before writing multiple chunks (backends using one-shot writers, such as `webdav`, reject a second `writer.write()` call with `ENOTSUP`; use a single `store.write()` call there):
 
@@ -99,6 +99,24 @@ try {
   reader.dispose();
 }
 ```
+
+For large or early-exit directory listings, use `openLister` instead of `list()`. `list()` collects entries across pages before truncating to `limit`, while `openLister` yields entries incrementally from `next()`:
+
+```tsx
+const lister = await store.openLister("backups/", { recursive: true, limit: 100 });
+try {
+  for (;;) {
+    const entry = await lister.next();
+    if (entry === null) break;
+    // handle Entry
+  }
+} finally {
+  await lister.close();
+  lister.dispose();
+}
+```
+
+`next()` resolves to `null` at EOF or after `close()`; overlapping `next()` calls reject immediately with `TypeError`, and `limit: 0` rejects with `ERR_OUT_OF_RANGE`. `close()` waits for any pending `next()` to finish and does not cancel an in-flight request.
 
 ### 3. Render private images in `<Image>`
 
@@ -159,10 +177,11 @@ UpdaterRouter::new()
 
 - **Always enable the service feature**: calling `OpenDAL.open("s3", ...)` without `"s3"` in `features` throws `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. Check `OpenDAL.availableServices()` when supporting user-selected backends.
 - **No hidden quotas or sandbox interception**: `nsh-opendal` is a thin binding. Do not expect it to enforce NSH `capabilities.network` / `capabilities.fs` or 64 MiB read caps. If you need retries, timeouts, or concurrency limits, add OpenDAL layers on a Rust-constructed `Operator` and expose it via `OpenDAL.named()`.
-- **Dispose handles**: call `storage.dispose()`, `reader.dispose()`, and `writer.dispose()` when finished (or use `using`) instead of waiting for GC.
-- **Never overlap `reader.next()`**: concurrent `next()` calls on the same `StorageReader` immediately reject with `TypeError`.
+- **Dispose handles**: call `storage.dispose()`, `reader.dispose()`, `lister.dispose()`, and `writer.dispose()` when finished (or use `using`) instead of waiting for GC.
+- **Never overlap `reader.next()` or `lister.next()`**: concurrent `next()` calls on the same handle immediately reject with `TypeError`.
+- **Lister lifecycle**: `next()` resolves `null` at EOF or after `close()`. `close()` releases the underlying lister but waits for any pending `next()` to finish and does not cancel an in-flight request. Use `openLister()` instead of `list()` when you may stop early.
 - **Abort after failed `writer.close()`**: a failed or cancelled `close()` blocks further `write()`/`close()` calls until `abort()` succeeds; `abort()` can be retried.
-- **`list` options (`limit`, `startAfter`)**: `startAfter` is forwarded to backends that support it, but OpenDAL does not provide a universal sorted order across entries (for example, S3/R2/OSS/GCS group directories and files separately within a page, and `azblob`, `webdav`, `gdrive`, `dropbox`, and `github` reject `startAfter` with `ENOTSUP`), and `list()` collects entries before truncating to `limit`. Do not treat the last entry's `path` as a generic pagination cursor.
+- **Listing options (`limit`, `startAfter`)**: `limit` and `startAfter` apply to both `list()` and `openLister()`. `list()` collects entries across pages before truncating to `limit`; use `openLister()` for large prefixes or early exit. `startAfter` is forwarded to backends that support it, but OpenDAL does not provide a universal sorted order across entries (for example, S3/R2/OSS/GCS group directories and files separately within a page, and `azblob`, `webdav`, `gdrive`, `dropbox`, and `github` reject `startAfter` with `ENOTSUP`). Do not treat the last entry's `path` as a generic pagination cursor.
 - **Check capabilities before optional ops**: `writeCanMulti`, `copy`, `rename`, `createDir`, `presignRead`, and `presignWrite` vary by backend (`memory` rejects `copy` with `ENOTSUP`, and `webdav` uses a one-shot writer so multi-chunk `writer.write()` rejects with `ENOTSUP`).
 - **Keep `nsh-api/` in sync when modifying the crate itself**: CI runs `nsh compat check --features memory`.
 

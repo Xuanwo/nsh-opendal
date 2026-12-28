@@ -25,7 +25,7 @@ Matches `nsh-api/types/nsh-opendal.d.ts` and crate-root Rust exports.
 | `writeText(path, text, options?)` | `Promise<void>` | UTF-8 write helper. |
 | `stat(path)` | `Promise<Stat>` | `mode`, `isFile`, `isDir`, `contentLength`, optional `contentType`, `etag`, `lastModifiedMs`, `version`. |
 | `exists(path)` | `Promise<boolean>` | Whether `path` exists. |
-| `list(path, options?)` | `Promise<Entry[]>` | `options`: `{ recursive?, limit?, startAfter? }`. `limit: 0` rejects with `ERR_OUT_OF_RANGE`. |
+| `list(path, options?)` | `Promise<Entry[]>` | `options`: `{ recursive?, limit?, startAfter? }`. Collects entries across pages before truncating to `limit`; `limit: 0` rejects with `ERR_OUT_OF_RANGE`. |
 | `delete(path)` | `Promise<void>` | Deletes a single object or empty directory. |
 | `removeAll(path)` | `Promise<void>` | Recursively removes `path` and descendants. |
 | `createDir(path)` | `Promise<void>` | Creates directory marker (appends trailing `/` if missing). |
@@ -33,9 +33,18 @@ Matches `nsh-api/types/nsh-opendal.d.ts` and crate-root Rust exports.
 | `rename(from, to)` | `Promise<void>` | Server-side rename (check `capabilities().rename`). |
 | `presignRead(path, expiresSecs)` | `Promise<PresignedRequest>` | `{ method, url, headers }`; `expiresSecs` must be `> 0`. |
 | `presignWrite(path, expiresSecs)` | `Promise<PresignedRequest>` | `{ method, url, headers }`; `expiresSecs` must be `> 0`. |
+| `openLister(path, options?)` | `Promise<StorageLister>` | Streaming directory lister; same `ListOptions` as `list()`. `limit: 0` rejects with `ERR_OUT_OF_RANGE`. Prefer this over `list()` for large prefixes or early exit. |
 | `openReader(path, options?)` | `Promise<StorageReader>` | Streaming chunk reader. |
 | `openWriter(path, options?)` | `Promise<StorageWriter>` | Streaming chunk writer. |
 | `dispose()` / `[Symbol.dispose]()` | `void` | Frees the Rust handle immediately. |
+
+### `StorageLister`
+
+- `next(): Promise<Entry | null>` — Returns next entry or `null` at EOF / after `close()`. Concurrent `next()` rejects immediately with `TypeError`.
+- `close(): Promise<void>` — Releases the underlying lister. Waits for any pending `next()` to finish and does not cancel an in-flight request.
+- `dispose()` / `[Symbol.dispose]()`
+
+`openLister()` yields entries incrementally instead of collecting them like `list()`. The same `startAfter` rules apply: unsupported backends reject with `ENOTSUP`, and entry order is backend-defined, not a generic pagination cursor.
 
 ### `StorageReader`
 

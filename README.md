@@ -7,7 +7,7 @@ Unified cloud and object storage for [Native Shell (NSH)](https://github.com/lon
 
 Read, write, stream, list, and presign objects across S3, Cloudflare R2, MinIO, Aliyun OSS, GCS, Azure Blob, WebDAV, HTTP, Google Drive, Dropbox, OneDrive, GitHub, local filesystem, and in-memory storage — with one API from TSX and Rust.
 
-It is an [nshm](https://longbridge.github.io/nsh/docs/nshm), so a TSX app needs no Rust code of its own. `nsh-opendal` 0.0.2 targets **NSH 0.11** and **Apache OpenDAL 0.60**.
+It is an [nshm](https://longbridge.github.io/nsh/docs/nshm), so a TSX app needs no Rust code of its own. `nsh-opendal` 0.0.3 targets **NSH 0.11** and **Apache OpenDAL 0.60**.
 
 ## Quick start
 
@@ -114,6 +114,26 @@ try {
   reader.dispose();
 }
 ```
+
+### Stream large directory listings
+
+Use `openLister` instead of `list()` for large prefixes or when you may stop early. `list()` collects entries across pages before truncating to `limit`, while `openLister` yields entries incrementally from `next()`:
+
+```tsx
+const lister = await store.openLister("logs/", { recursive: true, limit: 100 });
+try {
+  for (;;) {
+    const entry = await lister.next();
+    if (entry === null) break;
+    // process entry
+  }
+} finally {
+  await lister.close();
+  lister.dispose();
+}
+```
+
+`next()` resolves to `null` at EOF or after `close()`; overlapping `next()` calls reject immediately with `TypeError`, and `limit: 0` rejects with `ERR_OUT_OF_RANGE`. `close()` waits for any pending `next()` to finish and does not cancel an in-flight request. `startAfter` follows the same rules as `list()`: backends that do not support it reject with `ENOTSUP`, and entry order is backend-defined, not a generic pagination cursor.
 
 ### Display private images in `<Image>`
 
@@ -265,7 +285,7 @@ This repository ships an agent skill in [`skills/nsh-opendal/`](skills/nsh-opend
 - **Thin binding by design.** `OpenDAL.open(scheme, config)` delegates directly to `opendal::Operator::via_iter` and uses OpenDAL's built-in `reqwest` HTTP transport. There are no hardcoded read/list/in-flight byte limits and no binding-level network, filesystem, or credential interception.
 - **Platforms and Web target.** Native desktop (macOS, Windows, Linux) and mobile (iOS, Android) targets are supported. HTTP-backed services use native `reqwest` + Tokio; if your app also packages for `--target web`, scope `nsh-opendal` to native `"targets"` in `nsh.json` with a web alias shim.
 - **Range reads.** An explicit `length` in `read` / `readText` / `openReader` returns up to `length` bytes and stops cleanly at EOF rather than failing on shorter objects; `length: 0` returns empty bytes.
-- **Streaming lifecycle.** `StorageReader.next()` rejects overlapping calls immediately with a `TypeError`. On `StorageWriter`, a failed or cancelled `close()` keeps the writer available for `abort()` while blocking further writes and closes until `abort()` succeeds; dropping an unclosed writer starts a best-effort background `abort()` when opened on a Tokio runtime.
+- **Streaming lifecycle.** `StorageReader.next()` and `StorageLister.next()` reject overlapping calls immediately with a `TypeError`. `StorageLister.close()` waits for any pending `next()` to finish and does not cancel an in-flight request; `next()` resolves `null` at EOF or after `close()`. On `StorageWriter`, a failed or cancelled `close()` keeps the writer available for `abort()` while blocking further writes and closes until `abort()` succeeds; dropping an unclosed writer starts a best-effort background `abort()` when opened on a Tokio runtime.
 - **Feature compatibility with NSH JS crypto.** `s3`, `r2`, and `oss` enable only `reqsign`'s default HMAC signer so they resolve cleanly alongside `nsh-engine`'s default `js` feature. `gcs`, `gdrive`, and `azblob` enable `opendal/reqsign-rustcrypto`, which currently requires `rsa 0.10.0` (conflicting with `nsh-js`'s `crypto` feature on `rsa 0.10.0-rc.19`).
 
 ## License
