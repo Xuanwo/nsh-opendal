@@ -47,6 +47,7 @@ nsh-opendal.d.ts: Storage.exists 0.0.1
 nsh-opendal.d.ts: Storage.get root 0.0.1
 nsh-opendal.d.ts: Storage.get scheme 0.0.1
 nsh-opendal.d.ts: Storage.list 0.0.1
+nsh-opendal.d.ts: Storage.openLister 0.0.3
 nsh-opendal.d.ts: Storage.openReader 0.0.1
 nsh-opendal.d.ts: Storage.openWriter 0.0.1
 nsh-opendal.d.ts: Storage.presignRead 0.0.1
@@ -71,6 +72,12 @@ nsh-opendal.d.ts: StorageCapabilities.rename 0.0.1
 nsh-opendal.d.ts: StorageCapabilities.stat 0.0.1
 nsh-opendal.d.ts: StorageCapabilities.write 0.0.1
 nsh-opendal.d.ts: StorageCapabilities.writeCanMulti 0.0.1
+nsh-opendal.d.ts: StorageLister 0.0.3
+nsh-opendal.d.ts: StorageLister.[Symbol.dispose 0.0.3
+nsh-opendal.d.ts: StorageLister.close 0.0.3
+nsh-opendal.d.ts: StorageLister.dispose 0.0.3
+nsh-opendal.d.ts: StorageLister.next 0.0.3
+nsh-opendal.d.ts: StorageLister.private 0.0.3
 nsh-opendal.d.ts: StorageReader 0.0.1
 nsh-opendal.d.ts: StorageReader.[Symbol.dispose 0.0.1
 nsh-opendal.d.ts: StorageReader.close 0.0.1

@@ -411,6 +411,93 @@ fn js_read_ranges_reader_overlap_and_invalid_text() {
     app.wait_for("text:ok").unwrap();
 }
 
+#[cfg(feature = "memory")]
+#[test]
+fn js_open_lister_streams_limits_closes_and_rejects_overlap() {
+    let mut app = start_js(
+        r#"
+        import { mount, signal, Text, View } from "nsh";
+        import { OpenDAL } from "nsh-opendal";
+
+        const status = signal("running");
+
+        (async () => {
+          try {
+            const store = OpenDAL.open("memory");
+            await store.writeText("items/a.txt", "a");
+            await store.writeText("items/b.txt", "b");
+            await store.writeText("items/sub/c.txt", "c");
+
+            // Full recursive streaming list.
+            const lister = await store.openLister("items/", { recursive: true });
+            const paths = [];
+            for (;;) {
+              const entry = await lister.next();
+              if (entry === null) break;
+              if (entry.isFile) paths.push(entry.path);
+            }
+            await lister.close();
+            lister.dispose();
+            paths.sort();
+            if (paths.join(",") !== "items/a.txt,items/b.txt,items/sub/c.txt") {
+              throw new Error("unexpected recursive paths: " + JSON.stringify(paths));
+            }
+
+            // Explicit limit stops after N entries.
+            const limited = await store.openLister("items/", { recursive: true, limit: 2 });
+            let count = 0;
+            while ((await limited.next()) !== null) {
+              count += 1;
+            }
+            limited.dispose();
+            if (count !== 2) {
+              throw new Error("expected 2 entries with limit:2, got " + count);
+            }
+
+            // limit: 0 rejects with ERR_OUT_OF_RANGE.
+            let zeroCode = null;
+            try {
+              await store.openLister("items/", { limit: 0 });
+            } catch (err) {
+              zeroCode = err.code;
+            }
+            if (zeroCode !== "ERR_OUT_OF_RANGE") {
+              throw new Error("expected ERR_OUT_OF_RANGE for limit:0, got " + zeroCode);
+            }
+
+            // Overlapping next() rejects immediately with TypeError.
+            const overlap = await store.openLister("items/");
+            const first = overlap.next();
+            let overlapName = null;
+            try {
+              await overlap.next();
+            } catch (err) {
+              overlapName = err.name;
+            }
+            if (overlapName !== "TypeError") {
+              throw new Error("expected TypeError for overlapping next, got " + overlapName);
+            }
+            await first;
+            await overlap.close();
+            if ((await overlap.next()) !== null) {
+              throw new Error("expected null after close()");
+            }
+            overlap.dispose();
+
+            store.dispose();
+            status.set("ok");
+          } catch (err) {
+            status.set("err:" + (err.code ?? "") + ":" + err.message);
+          }
+        })();
+
+        mount(() => View({ children: Text({ children: () => status() }) }));
+        "#,
+    );
+
+    app.wait_for("text:ok").unwrap();
+}
+
 #[cfg(feature = "fs")]
 #[test]
 fn js_open_fs_roundtrip() {
