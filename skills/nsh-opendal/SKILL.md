@@ -184,6 +184,7 @@ UpdaterRouter::new()
 ## Sharp edges and rules
 
 - **Always enable the service feature**: calling `OpenDAL.open("s3", ...)` without `"s3"` in `features` throws `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. Check `OpenDAL.availableServices()` when supporting user-selected backends.
+- **Classify OpenDAL errors with `kind` and `temporary`**: `EAGAIN` covers both `ConditionNotMatch` (permanent, `temporary: false`) and `RateLimited` (may be `temporary: true`). `temporary` mirrors OpenDAL's retry classification for every kind, so transient `Unexpected`/`EIO` errors can also be `temporary: true`. Branch on `err.kind` and `err.temporary` instead of retrying every `EAGAIN`. `kind` and `temporary` require `nsh-opendal` 0.0.3+ or a source checkout newer than the published 0.0.2 release; 0.0.2 only exposes `code`, `syscall`, and `path`.
 - **No hidden quotas or sandbox interception**: `nsh-opendal` is a thin binding. Do not expect it to enforce NSH `capabilities.network` / `capabilities.fs` or 64 MiB read caps. If you need retries, timeouts, or concurrency limits, add OpenDAL layers on a Rust-constructed `Operator` and expose it via `OpenDAL.named()`.
 - **Dispose handles**: call `storage.dispose()`, `reader.dispose()`, `lister.dispose()`, and `writer.dispose()` when finished (or use `using`) instead of waiting for GC.
 - **Never overlap `reader.next()` or `lister.next()`**: concurrent `next()` calls on the same handle immediately reject with `TypeError`.

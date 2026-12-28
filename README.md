@@ -268,7 +268,29 @@ Only the features you enable are compiled into your app:
 
 ## Error codes
 
-OpenDAL failures reject with an `Error` carrying Node/NSH-style `code`, `syscall`, and `path` fields:
+OpenDAL failures reject with an `Error` carrying Node/NSH-style `code`, `kind`, `temporary`, `syscall`, and `path` fields:
+
+- `code`: stable Node/NSH-style code from the table below.
+- `kind`: the OpenDAL `ErrorKind` name (for example `"NotFound"`, `"ConditionNotMatch"`, or `"RateLimited"`).
+- `temporary`: the boolean returned by `opendal::Error::is_temporary()`; it is `true` only when OpenDAL marks the failed operation safe to retry. Permanent errors such as `ConditionNotMatch` are `false`.
+- `syscall`: the operation that failed (`"read"`, `"write"`, `"open"`, ...).
+- `path`: the requested path when the operation has one.
+
+`ConditionNotMatch` and `RateLimited` both keep `code: "EAGAIN"`, so branch on `kind` to distinguish an optimistic-concurrency conflict from rate limiting, and on `temporary` to decide whether retrying may help:
+
+```tsx
+try {
+  await store.writeText("state.json", data, { ifNotExists: true });
+} catch (err) {
+  if (err.code === "EAGAIN" && err.kind === "ConditionNotMatch") {
+    // Permanent conflict: the object already exists.
+  } else if (err.temporary) {
+    // Rate limit or transient backend failure: retry with backoff.
+  }
+}
+```
+
+`kind` and `temporary` require `nsh-opendal` 0.0.3+ or a source checkout newer than the published 0.0.2 release; 0.0.2 only provides `code`, `syscall`, and `path`. Binding-generated errors (such as `EILSEQ`, argument validation `ERR_OUT_OF_RANGE`, a missing `OpenDAL.named` operator, or `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`) also omit `kind` and `temporary`.
 
 | Code | Meaning |
 |---|---|
@@ -278,7 +300,7 @@ OpenDAL failures reject with an `Error` carrying Node/NSH-style `code`, `syscall
 | `EISDIR` / `ENOTDIR` | Entry type mismatch |
 | `ENOTSUP` | Operation not supported by the selected backend |
 | `EINVAL` | Invalid configuration, same-file operation, or closed writer |
-| `EAGAIN` | Condition not matched (`ifNotExists` / `ifMatch`) or rate limited |
+| `EAGAIN` | Condition not matched (`ifNotExists` / `ifMatch`) or rate limited; inspect `kind` |
 | `EILSEQ` | Invalid UTF-8 in `readText` |
 | `ERR_OUT_OF_RANGE` | Invalid range, zero `limit`, or zero `expiresSecs` |
 | `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` | Requested scheme was not enabled at compile time |

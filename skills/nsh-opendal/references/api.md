@@ -70,7 +70,14 @@ Matches `nsh-api/types/nsh-opendal.d.ts` and crate-root Rust exports.
 
 ## Error codes
 
-All OpenDAL errors reject with `Error & { code, syscall, path? }`:
+All OpenDAL errors reject with `Error & { code, kind, temporary, syscall, path? }`:
+
+- `code`: stable Node/NSH-style code from the table below.
+- `kind`: OpenDAL `ErrorKind` name (`"NotFound"`, `"ConditionNotMatch"`, `"RateLimited"`, ...).
+- `temporary`: boolean from `opendal::Error::is_temporary()`; permanent errors such as `ConditionNotMatch` are `false`, while retryable failures (for example `RateLimited`) may be `true`.
+- `syscall`: failed operation name; `path` is present when the operation has one.
+
+`EAGAIN` is shared by `ConditionNotMatch` and `RateLimited`; branch on `kind` to distinguish an optimistic-concurrency conflict from rate limiting, and use `temporary` to decide whether to retry. `kind` and `temporary` require `nsh-opendal` 0.0.3+ or a source checkout newer than the published 0.0.2 release (0.0.2 only exposes `code`, `syscall`, and `path`). Binding-side errors such as `EILSEQ`, argument `ERR_OUT_OF_RANGE`, a missing `OpenDAL.named` operator, and `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` do not include `kind` or `temporary`.
 
 | Code | Meaning |
 |---|---|
@@ -80,7 +87,7 @@ All OpenDAL errors reject with `Error & { code, syscall, path? }`:
 | `EISDIR` / `ENOTDIR` | Entry type mismatch |
 | `ENOTSUP` | Unsupported backend operation |
 | `EINVAL` | Invalid config, same-file operation, or closed/blocked writer |
-| `EAGAIN` | Condition not matched (`ifNotExists` / `ifMatch`) or rate limited |
+| `EAGAIN` | Condition not matched (`ifNotExists` / `ifMatch`) or rate limited; inspect `kind` |
 | `EILSEQ` | Invalid UTF-8 in `readText` |
 | `ERR_OUT_OF_RANGE` | Range overflow, `limit: 0`, or `expiresSecs: 0` |
 | `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` | Service feature not enabled at compile time |
