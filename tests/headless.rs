@@ -362,7 +362,7 @@ fn js_error_codes_and_named_operator() {
 
 #[cfg(feature = "memory")]
 #[test]
-fn js_error_exposes_kind_and_temporary() {
+fn js_error_exposes_codes_kind_and_temporary() {
     opendal::install_default();
     let limited = opendal::Operator::via_iter("memory", std::iter::empty::<(String, String)>())
         .unwrap()
@@ -394,7 +394,7 @@ fn js_error_exposes_kind_and_temporary() {
             }
             if (conflict === null) throw new Error("expected condition failure");
             check("conflict name", conflict.name, "Error");
-            check("conflict code", conflict.code, "EAGAIN");
+            check("conflict code", conflict.code, "ERR_CONDITION_NOT_MATCH");
             check("conflict kind", conflict.kind, "ConditionNotMatch");
             check("conflict temporary", conflict.temporary, false);
             check("conflict syscall", conflict.syscall, "write");

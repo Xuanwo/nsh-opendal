@@ -72,12 +72,14 @@ Matches `nsh-api/types/nsh-opendal.d.ts` and crate-root Rust exports.
 
 All OpenDAL errors reject with `Error & { code, kind, temporary, syscall, path? }`:
 
-- `code`: stable Node/NSH-style code from the table below.
+- `code`: stable Node/NSH-style code from the table below; branch on it independently of `kind` (`code` is the NSH/Node-style classification, while `kind` is OpenDAL's raw `ErrorKind`).
 - `kind`: OpenDAL `ErrorKind` name (`"NotFound"`, `"ConditionNotMatch"`, `"RateLimited"`, ...).
 - `temporary`: boolean from `opendal::Error::is_temporary()`. OpenDAL marks an error temporary when a layer that retains state can safely replay the same operation method; it is a retry classification hint, not a guarantee that an arbitrary JS call or broader workflow can be safely retried. Permanent and persistent errors are `false`.
 - `syscall`: failed operation name; `path` is present when the operation has one.
 
-`EAGAIN` is shared by `ConditionNotMatch` and `RateLimited`; branch on `kind` to distinguish an optimistic-concurrency conflict from rate limiting, and treat `temporary` only as an OpenDAL retry classification hint. Retry at the application level only when the operation can be safely replayed with fresh state: reader and lister streams end after a backend error (a later `next()` returns `null`), and a failed writer `close()` blocks further writes and closes until `abort()` succeeds. `kind` and `temporary` require a source checkout containing this change; published 0.0.2 and earlier source builds expose only `code`, `syscall`, and `path`. Binding-side errors such as `EILSEQ`, argument `ERR_OUT_OF_RANGE`, a missing `OpenDAL.named` operator, and `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` do not include `kind` or `temporary`.
+`ConditionNotMatch` rejects with `code: "ERR_CONDITION_NOT_MATCH"` (`kind: "ConditionNotMatch"`, `temporary: false`): a supplied precondition (`ifNotExists`, `ifMatch`, ...) failed, so fail and re-evaluate the current state instead of retrying the same call unchanged. `RateLimited` retains `code: "EAGAIN"`. Treat `temporary` only as an OpenDAL retry classification hint, and retry at the application level only when the operation can be safely replayed with fresh state: reader and lister streams end after a backend error (a later `next()` returns `null`), and a failed writer `close()` blocks further writes and closes until `abort()` succeeds.
+
+Migration from 0.0.2: condition failures previously used `code: "EAGAIN"`, shared with rate limiting. Switch conditional-operation branches from `EAGAIN` to `ERR_CONDITION_NOT_MATCH` and re-evaluate state instead of retrying unchanged; `EAGAIN` now means rate limiting. `kind`, `temporary`, and `ERR_CONDITION_NOT_MATCH` require a source checkout containing this change; published 0.0.2 and earlier source builds expose only `code`, `syscall`, and `path`. Binding-side errors such as `EILSEQ`, argument `ERR_OUT_OF_RANGE`, a missing `OpenDAL.named` operator, and `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` do not include `kind` or `temporary`.
 
 | Code | Meaning |
 |---|---|
@@ -87,7 +89,8 @@ All OpenDAL errors reject with `Error & { code, kind, temporary, syscall, path? 
 | `EISDIR` / `ENOTDIR` | Entry type mismatch |
 | `ENOTSUP` | Unsupported backend operation |
 | `EINVAL` | Invalid config, same-file operation, or closed/blocked writer |
-| `EAGAIN` | Condition not matched (`ifNotExists` / `ifMatch`) or rate limited; inspect `kind` |
+| `EAGAIN` | Rate limited (`RateLimited`) |
+| `ERR_CONDITION_NOT_MATCH` | A supplied precondition (`ifNotExists` / `ifMatch`) failed; re-evaluate state instead of retrying unchanged |
 | `EILSEQ` | Invalid UTF-8 in `readText` |
 | `ERR_OUT_OF_RANGE` | Range overflow, `limit: 0`, or `expiresSecs: 0` |
 | `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` | Service feature not enabled at compile time |

@@ -3,11 +3,12 @@
 use nsh_core::element::{JsError, codes};
 
 /// Maps an [`opendal::Error`] to an NSH [`JsError`] with a stable Node/NSH
-/// error `code`, the OpenDAL error `kind`, and OpenDAL's `temporary` retry
+/// error `code`, the raw OpenDAL error `kind`, and OpenDAL's `temporary` retry
 /// classification.
 ///
-/// `ConditionNotMatch` and `RateLimited` intentionally keep the shared
-/// `EAGAIN` code for compatibility; callers distinguish them via `kind`.
+/// `ConditionNotMatch` reports a failed explicit precondition rather than a
+/// retryable condition, so it uses `ERR_CONDITION_NOT_MATCH`; `RateLimited`
+/// keeps `EAGAIN`. Code and kind are separate contracts.
 pub(crate) fn from_opendal(err: opendal::Error, op: &'static str, path: Option<&str>) -> JsError {
     use opendal::ErrorKind;
 
@@ -23,7 +24,9 @@ pub(crate) fn from_opendal(err: opendal::Error, op: &'static str, path: Option<&
         ErrorKind::RangeNotSatisfied => JsError::Range(message).with_code("ERR_OUT_OF_RANGE"),
         ErrorKind::ConfigInvalid => JsError::Type(message).with_code("EINVAL"),
         ErrorKind::IsSameFile => JsError::Error(message).with_code("EINVAL"),
-        ErrorKind::ConditionNotMatch => JsError::Error(message).with_code("EAGAIN"),
+        ErrorKind::ConditionNotMatch => {
+            JsError::Error(message).with_code("ERR_CONDITION_NOT_MATCH")
+        }
         ErrorKind::RateLimited => JsError::Error(message).with_code("EAGAIN"),
         _ => JsError::Error(message).with_code("EIO"),
     };
@@ -73,7 +76,7 @@ mod tests {
     }
 
     #[test]
-    fn preserves_codes_and_exposes_kind_and_temporary() {
+    fn maps_codes_and_exposes_kind_and_temporary() {
         let mappings = [
             (
                 ErrorKind::Unexpected,
@@ -133,7 +136,7 @@ mod tests {
             (
                 ErrorKind::ConditionNotMatch,
                 ErrorClass::Error,
-                "EAGAIN",
+                "ERR_CONDITION_NOT_MATCH",
                 "ConditionNotMatch",
             ),
             (
@@ -175,7 +178,7 @@ mod tests {
         assert_read_error(
             from_opendal(condition, "read", Some("bucket/key")),
             ErrorClass::Error,
-            "EAGAIN",
+            "ERR_CONDITION_NOT_MATCH",
             "ConditionNotMatch",
             false,
         );

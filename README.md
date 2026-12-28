@@ -270,31 +270,31 @@ Only the features you enable are compiled into your app:
 
 OpenDAL failures reject with an `Error` carrying Node/NSH-style `code`, `kind`, `temporary`, `syscall`, and `path` fields:
 
-- `code`: stable Node/NSH-style code from the table below.
+- `code`: stable Node/NSH-style code from the table below; branch on it independently of `kind` (`code` is the NSH/Node-style classification, while `kind` is OpenDAL's raw `ErrorKind`).
 - `kind`: the OpenDAL `ErrorKind` name (for example `"NotFound"`, `"ConditionNotMatch"`, or `"RateLimited"`).
 - `temporary`: the boolean from `opendal::Error::is_temporary()`. OpenDAL marks an error temporary when a layer that retains state can safely replay the same operation method; it does not mean an arbitrary JS call or broader workflow is safe to retry. Permanent and persistent errors are `false`.
 - `syscall`: the operation that failed (`"read"`, `"write"`, `"open"`, ...).
 - `path`: the requested path when the operation has one.
 
-`ConditionNotMatch` and `RateLimited` both keep `code: "EAGAIN"`, so branch on `kind` to distinguish an optimistic-concurrency conflict from rate limiting, and treat `temporary` only as a hint about OpenDAL's retry classification:
+`ConditionNotMatch` rejects with `code: "ERR_CONDITION_NOT_MATCH"` (`kind: "ConditionNotMatch"`, `temporary: false`): a caller-supplied precondition (`ifNotExists`, `ifMatch`, ...) failed, so fail and re-evaluate the current state (for example, re-stat and refresh the ETag or version) instead of retrying the same call unchanged. `RateLimited` retains `code: "EAGAIN"`; treat `temporary` only as a hint about OpenDAL's retry classification, and retry only when the application can safely replay the call with fresh state:
 
 ```tsx
 try {
   await store.writeText("state.json", data, { ifNotExists: true });
 } catch (err) {
-  if (err.code === "EAGAIN" && err.kind === "ConditionNotMatch") {
-    // Permanent conflict: the object already exists.
-  } else if (err.temporary) {
-    // Temporary classification (for example rate limiting or a transient
-    // backend failure). Retry with backoff only if the application can safely
-    // replay this call with fresh state; the flag is not a replay guarantee.
+  if (err.code === "ERR_CONDITION_NOT_MATCH") {
+    // Failed precondition (kind: "ConditionNotMatch", temporary: false).
+    // Do not retry this write unchanged; fail, or re-evaluate current state.
+  } else if (err.code === "EAGAIN" && err.temporary) {
+    // Rate limited (kind: "RateLimited"). Retry with backoff only if the
+    // application can safely replay this call with fresh state.
   }
 }
 ```
 
 A failed reader or lister stream ends, so later `next()` calls return `null`; a failed `StorageWriter.close()` blocks further writes and closes until `abort()` succeeds. These handles do not transparently resume or replay a failed call.
 
-`kind` and `temporary` are available only in a source checkout containing this change; published 0.0.2 and earlier source builds expose only `code`, `syscall`, and `path`. Binding-generated errors (such as `EILSEQ`, argument validation `ERR_OUT_OF_RANGE`, a missing `OpenDAL.named` operator, or `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`) also omit `kind` and `temporary`.
+Migration from 0.0.2: condition failures previously used `code: "EAGAIN"`, shared with rate limiting. Switch conditional-operation branches from `EAGAIN` to `ERR_CONDITION_NOT_MATCH` and re-evaluate state instead of retrying unchanged; `EAGAIN` now means rate limiting. `kind`, `temporary`, and `ERR_CONDITION_NOT_MATCH` are available only in a source checkout containing this change; published 0.0.2 and earlier source builds expose only `code`, `syscall`, and `path`. Binding-generated errors (such as `EILSEQ`, argument validation `ERR_OUT_OF_RANGE`, a missing `OpenDAL.named` operator, or `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`) also omit `kind` and `temporary`.
 
 | Code | Meaning |
 |---|---|
@@ -304,7 +304,8 @@ A failed reader or lister stream ends, so later `next()` calls return `null`; a 
 | `EISDIR` / `ENOTDIR` | Entry type mismatch |
 | `ENOTSUP` | Operation not supported by the selected backend |
 | `EINVAL` | Invalid configuration, same-file operation, or closed writer |
-| `EAGAIN` | Condition not matched (`ifNotExists` / `ifMatch`) or rate limited; inspect `kind` |
+| `EAGAIN` | Rate limited (`RateLimited`) |
+| `ERR_CONDITION_NOT_MATCH` | A supplied precondition (`ifNotExists` / `ifMatch`) failed; re-evaluate state instead of retrying unchanged |
 | `EILSEQ` | Invalid UTF-8 in `readText` |
 | `ERR_OUT_OF_RANGE` | Invalid range, zero `limit`, or zero `expiresSecs` |
 | `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` | Requested scheme was not enabled at compile time |
