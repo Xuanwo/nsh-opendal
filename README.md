@@ -7,7 +7,7 @@ Unified cloud and object storage for [Native Shell (NSH)](https://github.com/lon
 
 Read, write, stream, list, and presign objects across S3, Cloudflare R2, MinIO, Aliyun OSS, GCS, Azure Blob, WebDAV, HTTP, Google Drive, Dropbox, OneDrive, GitHub, local filesystem, and in-memory storage — with one API from TSX and Rust.
 
-It is an [nshm](https://longbridge.github.io/nsh/docs/nshm), so a TSX app needs no Rust code of its own. `nsh-opendal` 0.0.3 targets **NSH 0.11** and **Apache OpenDAL 0.60**.
+It is an [nshm](https://longbridge.github.io/nsh/docs/nshm), so a TSX app needs no Rust code of its own. The crate targets **NSH 0.11** and **Apache OpenDAL 0.60**.
 
 ## Quick start
 
@@ -21,6 +21,12 @@ Or from GitHub:
 
 ```sh
 nsh add github:native-shell/nsh-opendal --features s3
+```
+
+The published 0.0.2 release does not include `openLister` / `StorageLister`; that API requires `nsh-opendal` 0.0.3+ or a source checkout containing it. To install from a local source checkout with `openLister`:
+
+```sh
+nsh add --path ../nsh-opendal --features s3
 ```
 
 Open a storage and read/write from TSX:
@@ -116,6 +122,8 @@ try {
 ```
 
 ### Stream large directory listings
+
+`openLister` / `StorageLister` require `nsh-opendal` 0.0.3+ or a source checkout containing them; the published 0.0.2 release only provides `list()`.
 
 Use `openLister` instead of `list()` for large prefixes or when you may stop early. `list()` collects entries across pages before truncating to `limit`, while `openLister` yields entries incrementally from `next()`:
 

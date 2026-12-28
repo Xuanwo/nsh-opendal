@@ -2,6 +2,8 @@
 
 Matches `nsh-api/types/nsh-opendal.d.ts` and crate-root Rust exports.
 
+`openLister` / `StorageLister` require `nsh-opendal` 0.0.3+ or a source checkout containing them; the published 0.0.2 release does not include them.
+
 ## TSX Module: `"nsh-opendal"`
 
 ### `OpenDAL`

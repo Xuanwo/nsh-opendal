@@ -20,12 +20,18 @@ nsh add nsh-opendal --features s3,r2,webdav
 nsh add github:native-shell/nsh-opendal --features s3
 ```
 
+The published 0.0.2 release does not include `openLister` / `StorageLister`; that API requires `nsh-opendal` 0.0.3+ or a source checkout containing it. To install from a local source checkout with `openLister`:
+
+```sh
+nsh add --path ../nsh-opendal --features s3
+```
+
 In `nsh.json`, features are recorded under `"dependencies"`:
 
 ```json
 {
   "dependencies": {
-    "nsh-opendal": { "version": "^0.0.3", "features": ["s3", "r2"] }
+    "nsh-opendal": { "version": "^0.0.2", "features": ["s3", "r2"] }
   }
 }
 ```
@@ -99,6 +105,8 @@ try {
   reader.dispose();
 }
 ```
+
+`openLister` / `StorageLister` require `nsh-opendal` 0.0.3+ or a source checkout containing them; the published 0.0.2 release only provides `list()`.
 
 For large or early-exit directory listings, use `openLister` instead of `list()`. `list()` collects entries across pages before truncating to `limit`, while `openLister` yields entries incrementally from `next()`:
 
