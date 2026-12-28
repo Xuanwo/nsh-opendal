@@ -3,8 +3,10 @@
 # `nsh compat record`: do not edit.
 nsh-opendal.d.ts: Entry 0.0.1
 nsh-opendal.d.ts: Entry.contentLength 0.0.1
+nsh-opendal.d.ts: Entry.etag 0.0.3
 nsh-opendal.d.ts: Entry.isDir 0.0.1
 nsh-opendal.d.ts: Entry.isFile 0.0.1
+nsh-opendal.d.ts: Entry.lastModifiedMs 0.0.3
 nsh-opendal.d.ts: Entry.mode 0.0.1
 nsh-opendal.d.ts: Entry.name 0.0.1
 nsh-opendal.d.ts: Entry.path 0.0.1
@@ -28,13 +30,19 @@ nsh-opendal.d.ts: ReadOptions.length 0.0.1
 nsh-opendal.d.ts: ReadOptions.offset 0.0.1
 nsh-opendal.d.ts: ReadOptions.version 0.0.1
 nsh-opendal.d.ts: Stat 0.0.1
+nsh-opendal.d.ts: Stat.cacheControl 0.0.3
+nsh-opendal.d.ts: Stat.contentDisposition 0.0.3
+nsh-opendal.d.ts: Stat.contentEncoding 0.0.3
+nsh-opendal.d.ts: Stat.contentLanguage 0.0.3
 nsh-opendal.d.ts: Stat.contentLength 0.0.1
+nsh-opendal.d.ts: Stat.contentMd5 0.0.3
 nsh-opendal.d.ts: Stat.contentType 0.0.1
 nsh-opendal.d.ts: Stat.etag 0.0.1
 nsh-opendal.d.ts: Stat.isDir 0.0.1
 nsh-opendal.d.ts: Stat.isFile 0.0.1
 nsh-opendal.d.ts: Stat.lastModifiedMs 0.0.1
 nsh-opendal.d.ts: Stat.mode 0.0.1
+nsh-opendal.d.ts: Stat.userMetadata 0.0.3
 nsh-opendal.d.ts: Stat.version 0.0.1
 nsh-opendal.d.ts: Storage 0.0.1
 nsh-opendal.d.ts: Storage.[Symbol.dispose 0.0.1
@@ -94,7 +102,12 @@ nsh-opendal.d.ts: StorageWriter.write 0.0.1
 nsh-opendal.d.ts: StorageWriter.writeText 0.0.1
 nsh-opendal.d.ts: WriteOptions 0.0.1
 nsh-opendal.d.ts: WriteOptions.cacheControl 0.0.1
+nsh-opendal.d.ts: WriteOptions.chunk 0.0.3
+nsh-opendal.d.ts: WriteOptions.concurrent 0.0.3
 nsh-opendal.d.ts: WriteOptions.contentDisposition 0.0.1
+nsh-opendal.d.ts: WriteOptions.contentEncoding 0.0.3
+nsh-opendal.d.ts: WriteOptions.contentLanguage 0.0.3
 nsh-opendal.d.ts: WriteOptions.contentType 0.0.1
 nsh-opendal.d.ts: WriteOptions.ifMatch 0.0.1
 nsh-opendal.d.ts: WriteOptions.ifNotExists 0.0.1
+nsh-opendal.d.ts: WriteOptions.userMetadata 0.0.3

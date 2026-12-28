@@ -7,7 +7,7 @@ Unified cloud and object storage for [Native Shell (NSH)](https://github.com/lon
 
 Read, write, stream, list, and presign objects across S3, Cloudflare R2, MinIO, Aliyun OSS, GCS, Azure Blob, WebDAV, HTTP, Google Drive, Dropbox, OneDrive, GitHub, local filesystem, and in-memory storage — with one API from TSX and Rust.
 
-It is an [nshm](https://longbridge.github.io/nsh/docs/nshm), so a TSX app needs no Rust code of its own. The crate targets **NSH 0.11** and **Apache OpenDAL 0.60**.
+It is an [nshm](https://longbridge.github.io/nsh/docs/nshm), so a TSX app needs no Rust code of its own. The crate targets **NSH 0.11** and **Apache OpenDAL 0.60**; the latest published release is 0.0.2.
 
 ## Quick start
 
@@ -23,7 +23,7 @@ Or from GitHub:
 nsh add github:native-shell/nsh-opendal --features s3
 ```
 
-The published 0.0.2 release does not include `openLister` / `StorageLister`; that API requires `nsh-opendal` 0.0.3+ or a source checkout containing it. To install from a local source checkout with `openLister`:
+The published 0.0.2 release does not include `openLister` / `StorageLister`, listing entry metadata, or the expanded `Stat`/`WriteOptions` fields and multipart tuning documented below; those require `nsh-opendal` 0.0.3+ or a source checkout containing them. To install from a local source checkout:
 
 ```sh
 nsh add --path ../nsh-opendal --features s3
@@ -133,7 +133,7 @@ try {
   for (;;) {
     const entry = await lister.next();
     if (entry === null) break;
-    // process entry
+    // process entry: entry.lastModifiedMs / entry.etag come from listing metadata when available
   }
 } finally {
   await lister.close();
@@ -142,6 +142,37 @@ try {
 ```
 
 `next()` resolves to `null` at EOF or after `close()`; overlapping `next()` calls reject immediately with `TypeError`, and `limit: 0` rejects with `ERR_OUT_OF_RANGE`. `close()` waits for any pending `next()` to finish and does not cancel an in-flight request. `startAfter` follows the same rules as `list()`: backends that do not support it reject with `ENOTSUP`, and entry order is backend-defined, not a generic pagination cursor.
+
+Entries from both `list()` and `openLister()` include `lastModifiedMs` and `etag` when the backend provides them in listing metadata, without extra `stat()` calls. These fields are source-only until the next release and are omitted when the backend does not report them.
+
+### Write HTTP metadata and tune multipart uploads
+
+The expanded `Entry`, `Stat`, and `WriteOptions` fields documented here are source-only until the next release; the published 0.0.2 crate does not include them. Existing TSX calls remain compatible because the added fields are optional. Rust callers that construct these structs with struct literals or destructure them exhaustively must account for the new fields: use `..` in patterns and `..Default::default()` when building `WriteOptions` (or specify the new fields).
+
+`write`, `writeText`, and `openWriter` accept HTTP metadata (`contentEncoding`, `contentLanguage`), custom `userMetadata`, and multipart tuning (`chunk`, `concurrent`). `stat()` returns `cacheControl`, `contentDisposition`, `contentEncoding`, `contentLanguage`, `contentMd5`, and `userMetadata` when the backend provides them:
+
+```tsx
+const writer = await store.openWriter("archive.tar", {
+  contentType: "application/x-tar",
+  contentEncoding: "identity",
+  contentLanguage: "en",
+  userMetadata: { owner: "alice", project: "backups" },
+  chunk: 8 * 1024 * 1024,
+  concurrent: 4,
+});
+try {
+  await writer.write(chunkBytes);
+  await writer.close();
+} finally {
+  writer.dispose();
+}
+
+const meta = await store.stat("archive.tar");
+// meta.contentEncoding === "identity"
+// meta.userMetadata.owner === "alice"
+```
+
+`chunk` and `concurrent` accept whole JS numbers that fit `u64`, then convert to platform `usize`: `0` rejects with `ERR_OUT_OF_RANGE`; negative, fractional, non-finite, or out-of-`u64` numbers fail JS argument conversion with `TypeError` (no error `code`); and a whole number that fits `u64` but exceeds `usize::MAX` on a 32-bit target rejects with `ERR_OUT_OF_RANGE` before OpenDAL is called. On 64-bit targets every `u64` value fits `usize`. Supplying `userMetadata` (including an empty object) requires backend support for OpenDAL's `write_with_user_metadata`; unsupported backends reject with `ENOTSUP`. Optional metadata fields the backend does not report are omitted from the returned objects.
 
 ### Display private images in `<Image>`
 
@@ -307,9 +338,11 @@ Migration from 0.0.2: condition failures previously used `code: "EAGAIN"`, share
 | `EAGAIN` | Rate limited (`RateLimited`) |
 | `ERR_CONDITION_NOT_MATCH` | A supplied precondition (`ifNotExists` / `ifMatch`) failed; re-evaluate state instead of retrying unchanged |
 | `EILSEQ` | Invalid UTF-8 in `readText` |
-| `ERR_OUT_OF_RANGE` | Invalid range, zero `limit`, or zero `expiresSecs` |
+| `ERR_OUT_OF_RANGE` | Invalid range, zero `limit`, zero `expiresSecs`, zero `chunk`/`concurrent`, or `chunk`/`concurrent` above platform `usize` on 32-bit |
 | `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` | Requested scheme was not enabled at compile time |
 | `EIO` | Other backend or transport error |
+
+Negative, fractional, non-finite, or out-of-`u64` JS numbers for `chunk`/`concurrent` fail argument conversion with `TypeError` instead of one of these codes.
 
 ## Agent skill
 

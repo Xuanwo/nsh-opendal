@@ -2,7 +2,7 @@
 
 Matches `nsh-api/types/nsh-opendal.d.ts` and crate-root Rust exports.
 
-`openLister` / `StorageLister` require `nsh-opendal` 0.0.3+ or a source checkout containing them; the published 0.0.2 release does not include them.
+`openLister` / `StorageLister`, listing `Entry` metadata, and the expanded `Stat`/`WriteOptions` fields below require `nsh-opendal` 0.0.3+ or a source checkout containing them; the published 0.0.2 release does not include them, and existing 0.0.2 TSX calls remain compatible because the added fields are optional. Rust callers matching `Entry`/`Stat`/`WriteOptions` exhaustively or using struct literals must add the new fields: use `..` in patterns and `..Default::default()` when constructing `WriteOptions` (or specify the new fields).
 
 ## TSX Module: `"nsh-opendal"`
 
@@ -23,11 +23,11 @@ Matches `nsh-api/types/nsh-opendal.d.ts` and crate-root Rust exports.
 | `capabilities()` | `() => StorageCapabilities` | Runtime feature flags (`read`, `write`, `writeCanMulti`, `delete`, `list`, `stat`, `copy`, `rename`, `createDir`, `presignRead`, `presignWrite`). |
 | `read(path, options?)` | `Promise<Uint8Array>` | Explicit `length` stops cleanly at EOF; `length: 0` returns empty bytes. |
 | `readText(path, options?)` | `Promise<string>` | UTF-8 text; invalid UTF-8 rejects with `EILSEQ`. |
-| `write(path, data, options?)` | `Promise<void>` | Creates or replaces object. |
-| `writeText(path, text, options?)` | `Promise<void>` | UTF-8 write helper. |
-| `stat(path)` | `Promise<Stat>` | `mode`, `isFile`, `isDir`, `contentLength`, optional `contentType`, `etag`, `lastModifiedMs`, `version`. |
+| `write(path, data, options?)` | `Promise<void>` | Creates or replaces object; forwards all `WriteOptions`. |
+| `writeText(path, text, options?)` | `Promise<void>` | UTF-8 write helper; forwards all `WriteOptions`. |
+| `stat(path)` | `Promise<Stat>` | `mode`, `isFile`, `isDir`, `contentLength`, optional `contentType`, `etag`, `lastModifiedMs`, `version`, `cacheControl`, `contentDisposition`, `contentEncoding`, `contentLanguage`, `contentMd5`, `userMetadata`. |
 | `exists(path)` | `Promise<boolean>` | Whether `path` exists. |
-| `list(path, options?)` | `Promise<Entry[]>` | `options`: `{ recursive?, limit?, startAfter? }`. Collects entries across pages before truncating to `limit`; `limit: 0` rejects with `ERR_OUT_OF_RANGE`. |
+| `list(path, options?)` | `Promise<Entry[]>` | `options`: `{ recursive?, limit?, startAfter? }`. Collects entries across pages before truncating to `limit`; `limit: 0` rejects with `ERR_OUT_OF_RANGE`. Entries include listing `lastModifiedMs`/`etag` when provided by the backend. |
 | `delete(path)` | `Promise<void>` | Deletes a single object or empty directory. |
 | `removeAll(path)` | `Promise<void>` | Recursively removes `path` and descendants. |
 | `createDir(path)` | `Promise<void>` | Creates directory marker (appends trailing `/` if missing). |
@@ -65,7 +65,11 @@ Matches `nsh-api/types/nsh-opendal.d.ts` and crate-root Rust exports.
 ### Option types
 
 - **`ReadOptions`**: `{ offset?, length?, ifMatch?, ifNoneMatch?, version? }`
-- **`WriteOptions`**: `{ contentType?, cacheControl?, contentDisposition?, ifNotExists?, ifMatch? }`
+- **`WriteOptions`**: `{ contentType?, cacheControl?, contentDisposition?, contentEncoding?, contentLanguage?, userMetadata?, ifNotExists?, ifMatch?, chunk?, concurrent? }`
+  - `userMetadata` is `Record<string, string>` and requires backend `write_with_user_metadata` support (`ENOTSUP` otherwise), including when passing `{}`.
+  - `chunk` and `concurrent` are multipart tuning options: accept whole JS numbers that fit `u64`, then convert to platform `usize`. `0` rejects with `ERR_OUT_OF_RANGE`; negative, fractional, non-finite, or out-of-`u64` numbers fail JS argument conversion with `TypeError` (no `code`); a whole number that fits `u64` but exceeds `usize::MAX` on a 32-bit target rejects with `ERR_OUT_OF_RANGE` before OpenDAL is called.
+- **`Stat` optional fields**: `contentType`, `etag`, `lastModifiedMs`, `version`, `cacheControl`, `contentDisposition`, `contentEncoding`, `contentLanguage`, `contentMd5`, and `userMetadata` are omitted when the backend does not report them.
+- **`Entry`**: `{ path, name, mode, isFile, isDir, contentLength, lastModifiedMs?, etag? }`; `lastModifiedMs` and `etag` come from listing metadata on both `list()` and `openLister()` without extra `stat()` calls and are omitted when unavailable.
 - **`ListOptions`**: `{ recursive?, limit?, startAfter? }`
 
 ## Error codes
@@ -92,9 +96,11 @@ Migration from 0.0.2: condition failures previously used `code: "EAGAIN"`, share
 | `EAGAIN` | Rate limited (`RateLimited`) |
 | `ERR_CONDITION_NOT_MATCH` | A supplied precondition (`ifNotExists` / `ifMatch`) failed; re-evaluate state instead of retrying unchanged |
 | `EILSEQ` | Invalid UTF-8 in `readText` |
-| `ERR_OUT_OF_RANGE` | Range overflow, `limit: 0`, or `expiresSecs: 0` |
+| `ERR_OUT_OF_RANGE` | Range overflow, `limit: 0`, `expiresSecs: 0`, zero `chunk`/`concurrent`, or `chunk`/`concurrent` above platform `usize` on 32-bit |
 | `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` | Service feature not enabled at compile time |
 | `EIO` | Other backend or transport failure |
+
+Negative, fractional, non-finite, or out-of-`u64` JS numbers for `chunk`/`concurrent` fail argument conversion with `TypeError` (no `code`) instead of one of these codes.
 
 ## Rust exports (`nsh_opendal`)
 
