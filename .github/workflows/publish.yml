@@ -27,7 +27,7 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Require a stable version tag
         run: |
@@ -48,7 +48,7 @@ jobs:
 
       - name: Check whether the version is already on crates.io
         env:
-          CRATES_IO_USER_AGENT: Xuanwo/nsh-opendal publish workflow
+          CRATES_IO_USER_AGENT: ${{ github.repository }} publish workflow
         run: |
           set -euo pipefail
           url="https://crates.io/api/v1/crates/nsh-opendal/${VERSION}"
@@ -95,7 +95,7 @@ jobs:
 
       - name: Verify the published crate matches the tagged commit
         env:
-          CRATES_IO_USER_AGENT: Xuanwo/nsh-opendal publish workflow
+          CRATES_IO_USER_AGENT: ${{ github.repository }} publish workflow
         run: |
           set -euo pipefail
           api_url="https://crates.io/api/v1/crates/nsh-opendal/${VERSION}"
