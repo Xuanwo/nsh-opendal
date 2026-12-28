@@ -36,7 +36,7 @@ In `nsh.json`, features are recorded under `"dependencies"`:
 }
 ```
 
-The `"version": "^0.0.2"` example is registry-only: it resolves the published 0.0.2 crate and cannot use source-only APIs (`openLister`, listing entry metadata, expanded `Stat`/`WriteOptions` metadata, or `chunk`/`concurrent`). For a source checkout, use the source install above (`nsh add --path ../nsh-opendal --features s3`) or `nsh add github:native-shell/nsh-opendal --features s3`; existing 0.0.2 consumers keep working unchanged.
+The `"version": "^0.0.2"` example is registry-only: it resolves the published 0.0.2 crate and cannot use source-only APIs (`openLister`, listing entry metadata, expanded `Stat`/`WriteOptions` metadata, or `chunk`/`concurrent`). For a source checkout, use the source install above (`nsh add --path ../nsh-opendal --features s3`) or `nsh add github:native-shell/nsh-opendal --features s3`; existing 0.0.2 TSX consumers keep working unchanged, while Rust struct literals and exhaustive patterns need the new fields as noted below.
 
 - **Targets**: HTTP-backed services use OpenDAL's native `reqwest` + Tokio runtime. For apps that also build `--target web`, either scope `nsh-opendal` to native targets in `nsh.json` (`"targets": ["macos", "windows", "linux", "ios", "android"]`) with a `"resolve": { "alias": { "nsh-opendal": "./src/storage-web.ts" } }` shim, or verify your chosen features on `wasm32-unknown-unknown`.
 - **JS crypto compatibility**: `s3`, `r2`, and `oss` use `reqsign`'s default HMAC signer and resolve cleanly with NSH's default `js` feature. `gcs`, `gdrive`, and `azblob` pull `opendal/reqsign-rustcrypto` (`rsa 0.10.0`), which currently conflicts with `nsh-js`'s `crypto` feature (`rsa 0.10.0-rc.19`).
@@ -173,7 +173,7 @@ When an engine has a `NamedOperators` in its context, `OpenDAL.named()` reads on
 
 ### 5. Write HTTP metadata and tune multipart uploads
 
-These `WriteOptions` and `Stat` fields are source-only until the next release (not in published 0.0.2); existing calls remain compatible.
+The expanded `Entry`, `Stat`, and `WriteOptions` fields are source-only until the next release (not in published 0.0.2). Existing TSX calls remain compatible because the added fields are optional. Rust callers that construct these structs with struct literals or destructure them exhaustively must account for the new fields: use `..` in patterns and `..Default::default()` when building `WriteOptions` (or specify the new fields).
 
 ```tsx
 const writer = await store.openWriter("archive.tar", {
@@ -196,7 +196,7 @@ meta.contentEncoding; // "identity" when returned by the backend
 meta.userMetadata; // { owner: "alice" }
 ```
 
-`write`, `writeText`, and `openWriter` forward `contentEncoding`, `contentLanguage`, `userMetadata`, `chunk`, and `concurrent`. `stat()` exposes `cacheControl`, `contentDisposition`, `contentEncoding`, `contentLanguage`, `contentMd5`, and `userMetadata` when reported. `chunk`/`concurrent` must be positive integers: `0` rejects with `ERR_OUT_OF_RANGE`; fractional, negative, or overflowing JS numbers fail argument conversion with `TypeError`. Supplying `userMetadata` (including `{}`) requires backend support (`write_with_user_metadata`) and rejects with `ENOTSUP` otherwise.
+`write`, `writeText`, and `openWriter` forward `contentEncoding`, `contentLanguage`, `userMetadata`, `chunk`, and `concurrent`. `stat()` exposes `cacheControl`, `contentDisposition`, `contentEncoding`, `contentLanguage`, `contentMd5`, and `userMetadata` when reported. `chunk`/`concurrent` accept whole JS numbers that fit `u64`, then convert to platform `usize`: `0` rejects with `ERR_OUT_OF_RANGE`; negative, fractional, non-finite, or out-of-`u64` numbers fail JS argument conversion with `TypeError`; and a whole number that fits `u64` but exceeds `usize::MAX` on a 32-bit target rejects with `ERR_OUT_OF_RANGE` before OpenDAL is called. Supplying `userMetadata` (including `{}`) requires backend support (`write_with_user_metadata`) and rejects with `ENOTSUP` otherwise.
 
 ### 6. Private OTA updates (`updater` feature)
 
@@ -219,7 +219,8 @@ UpdaterRouter::new()
 - **Lister lifecycle**: `next()` resolves `null` at EOF or after `close()`. `close()` releases the underlying lister but waits for any pending `next()` to finish and does not cancel an in-flight request. Use `openLister()` instead of `list()` when you may stop early.
 - **Abort after failed `writer.close()`**: a failed or cancelled `close()` blocks further `write()`/`close()` calls until `abort()` succeeds; `abort()` can be retried.
 - **Listing options and entry metadata (`limit`, `startAfter`)**: `limit` and `startAfter` apply to both `list()` and `openLister()`. `list()` collects entries across pages before truncating to `limit`; use `openLister()` for large prefixes or early exit. `startAfter` is forwarded to backends that support it, but OpenDAL does not provide a universal sorted order across entries (for example, S3/R2/OSS/GCS group directories and files separately within a page, and `azblob`, `webdav`, `gdrive`, `dropbox`, and `github` reject `startAfter` with `ENOTSUP`). Do not treat the last entry's `path` as a generic pagination cursor. Both listing paths populate `lastModifiedMs` and `etag` from listing metadata when present without extra `stat()` calls; these fields are source-only until the next release.
-- **Write metadata and multipart tuning**: `WriteOptions` forwards `contentEncoding`, `contentLanguage`, `userMetadata`, and `chunk`/`concurrent` to `write`, `writeText`, and `openWriter`. `chunk` and `concurrent` are positive integers (`0` rejects with `ERR_OUT_OF_RANGE`; fractional, negative, or overflowing numbers fail argument conversion with `TypeError`). `userMetadata` (including `{}`) needs backend `write_with_user_metadata` support or rejects with `ENOTSUP`. Expanded `Stat`/`WriteOptions` fields are source-only until the next release, absent from published 0.0.2.
+- **Write metadata and multipart tuning**: `WriteOptions` forwards `contentEncoding`, `contentLanguage`, `userMetadata`, and `chunk`/`concurrent` to `write`, `writeText`, and `openWriter`. `chunk`/`concurrent` accept whole JS numbers that fit `u64`: `0` rejects with `ERR_OUT_OF_RANGE`; negative, fractional, non-finite, or out-of-`u64` numbers fail JS argument conversion with `TypeError`; and values above `usize::MAX` on 32-bit reject with `ERR_OUT_OF_RANGE`. `userMetadata` (including `{}`) needs backend `write_with_user_metadata` support or rejects with `ENOTSUP`. Expanded `Entry`/`Stat`/`WriteOptions` fields are source-only until the next release, absent from published 0.0.2.
+- **Rust and TSX compatibility**: TSX calls remain compatible because all added fields are optional. Rust callers matching `Entry`/`Stat`/`WriteOptions` exhaustively or using struct literals must add the new fields; use `..` in patterns and `..Default::default()` when constructing `WriteOptions`.
 - **Check capabilities before optional ops**: `writeCanMulti`, `copy`, `rename`, `createDir`, `presignRead`, and `presignWrite` vary by backend (`memory` rejects `copy` with `ENOTSUP`, and `webdav` uses a one-shot writer so multi-chunk `writer.write()` rejects with `ENOTSUP`).
 - **Keep `nsh-api/` in sync when modifying the crate itself**: CI runs `nsh compat check --features memory`.
 

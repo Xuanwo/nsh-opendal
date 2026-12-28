@@ -147,7 +147,7 @@ Entries from both `list()` and `openLister()` include `lastModifiedMs` and `etag
 
 ### Write HTTP metadata and tune multipart uploads
 
-The expanded `Stat` and `WriteOptions` fields in this section are source-only until the next release; the published 0.0.2 crate does not include them. Existing 0.0.2 calls remain compatible.
+The expanded `Entry`, `Stat`, and `WriteOptions` fields documented here are source-only until the next release; the published 0.0.2 crate does not include them. Existing TSX calls remain compatible because the added fields are optional. Rust callers that construct these structs with struct literals or destructure them exhaustively must account for the new fields: use `..` in patterns and `..Default::default()` when building `WriteOptions` (or specify the new fields).
 
 `write`, `writeText`, and `openWriter` accept HTTP metadata (`contentEncoding`, `contentLanguage`), custom `userMetadata`, and multipart tuning (`chunk`, `concurrent`). `stat()` returns `cacheControl`, `contentDisposition`, `contentEncoding`, `contentLanguage`, `contentMd5`, and `userMetadata` when the backend provides them:
 
@@ -172,7 +172,7 @@ const meta = await store.stat("archive.tar");
 // meta.userMetadata.owner === "alice"
 ```
 
-`chunk` and `concurrent` must be positive integers: `0` rejects with `ERR_OUT_OF_RANGE`, while fractional, negative, or overflowing JS numbers fail argument conversion with `TypeError`. Supplying `userMetadata` (including an empty object) requires backend support for OpenDAL's `write_with_user_metadata`; unsupported backends reject with `ENOTSUP`. Optional metadata fields the backend does not report are omitted from the returned objects.
+`chunk` and `concurrent` accept whole JS numbers that fit `u64`, then convert to platform `usize`: `0` rejects with `ERR_OUT_OF_RANGE`; negative, fractional, non-finite, or out-of-`u64` numbers fail JS argument conversion with `TypeError` (no error `code`); and a whole number that fits `u64` but exceeds `usize::MAX` on a 32-bit target rejects with `ERR_OUT_OF_RANGE` before OpenDAL is called. On 64-bit targets every `u64` value fits `usize`. Supplying `userMetadata` (including an empty object) requires backend support for OpenDAL's `write_with_user_metadata`; unsupported backends reject with `ENOTSUP`. Optional metadata fields the backend does not report are omitted from the returned objects.
 
 ### Display private images in `<Image>`
 
@@ -311,9 +311,11 @@ OpenDAL failures reject with an `Error` carrying Node/NSH-style `code`, `syscall
 | `EINVAL` | Invalid configuration, same-file operation, or closed writer |
 | `EAGAIN` | Condition not matched (`ifNotExists` / `ifMatch`) or rate limited |
 | `EILSEQ` | Invalid UTF-8 in `readText` |
-| `ERR_OUT_OF_RANGE` | Invalid range, zero `limit`, zero `expiresSecs`, or non-positive `chunk`/`concurrent` |
+| `ERR_OUT_OF_RANGE` | Invalid range, zero `limit`, zero `expiresSecs`, zero `chunk`/`concurrent`, or `chunk`/`concurrent` above platform `usize` on 32-bit |
 | `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` | Requested scheme was not enabled at compile time |
 | `EIO` | Other backend or transport error |
+
+Negative, fractional, non-finite, or out-of-`u64` JS numbers for `chunk`/`concurrent` fail argument conversion with `TypeError` instead of one of these codes.
 
 ## Agent skill
 

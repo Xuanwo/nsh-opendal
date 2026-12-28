@@ -43,41 +43,96 @@ fn memory_operator_with(value: &str) -> opendal::Operator {
 }
 
 #[cfg(feature = "memory")]
-mod listing_metadata_fixture {
-    use std::sync::Arc;
+mod fixture {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
 
     use nsh_opendal::opendal::raw::{
         Layer, OpCompose, OpCopy, OpCreateDir, OpList, OpPresign, OpRead, OpRename, OpRestore,
         OpStat, OpWrite, RpCreateDir, RpPresign, RpRename, RpRestore, RpStat, Service, ServiceInfo,
         Servicer, Timestamp, oio,
     };
-    use nsh_opendal::opendal::{self, Capability, Hints, OperationContext, Operator, Result};
+    use nsh_opendal::opendal::{
+        self, Buffer, Capability, Hints, Metadata, OperationContext, Operator, Result,
+    };
 
-    pub(super) const LISTING_ETAG: &str = "\"listing-etag\"";
-    pub(super) const LISTING_MODIFIED_MS: i64 = 1_700_000_000_123;
+    const LISTING_ETAG: &str = "\"listing-etag\"";
+    const LISTING_MODIFIED_MS: i64 = 1_700_000_000_123;
 
-    pub(super) fn operator() -> Operator {
-        opendal::install_default();
-        let op = Operator::via_iter("memory", std::iter::empty::<(String, String)>()).unwrap();
-        op.layer(ListingMetadataLayer)
-            .layer(opendal::layers::CapabilityOverrideLayer::from_overrides("stat=false").unwrap())
+    #[derive(Debug, Default)]
+    struct State {
+        stat_calls: usize,
+        concurrent: BTreeMap<String, Vec<usize>>,
+        write_sizes: BTreeMap<String, Vec<usize>>,
     }
 
-    #[derive(Debug)]
-    struct ListingMetadataLayer;
+    pub(super) struct Fixture {
+        operator: Operator,
+        state: Arc<Mutex<State>>,
+    }
 
-    impl Layer for ListingMetadataLayer {
-        fn apply_service(&self, srv: Servicer) -> Servicer {
-            Arc::new(ListingMetadataService { inner: srv })
+    impl Fixture {
+        pub(super) fn new() -> Self {
+            opendal::install_default();
+            let state = Arc::new(Mutex::new(State::default()));
+            let base =
+                Operator::via_iter("memory", std::iter::empty::<(String, String)>()).unwrap();
+            let operator = base.layer(FixtureLayer {
+                state: state.clone(),
+            });
+            Self { operator, state }
+        }
+
+        pub(super) fn operator(&self) -> Operator {
+            self.operator.clone()
+        }
+
+        pub(super) fn stat_calls(&self) -> usize {
+            self.state.lock().unwrap().stat_calls
+        }
+
+        pub(super) fn concurrent_for(&self, path: &str) -> Vec<usize> {
+            self.state
+                .lock()
+                .unwrap()
+                .concurrent
+                .get(path)
+                .cloned()
+                .unwrap_or_default()
+        }
+
+        pub(super) fn write_sizes_for(&self, path: &str) -> Vec<usize> {
+            self.state
+                .lock()
+                .unwrap()
+                .write_sizes
+                .get(path)
+                .cloned()
+                .unwrap_or_default()
         }
     }
 
     #[derive(Debug)]
-    struct ListingMetadataService {
-        inner: Servicer,
+    struct FixtureLayer {
+        state: Arc<Mutex<State>>,
     }
 
-    impl Service for ListingMetadataService {
+    impl Layer for FixtureLayer {
+        fn apply_service(&self, srv: Servicer) -> Servicer {
+            Arc::new(FixtureService {
+                inner: srv,
+                state: self.state.clone(),
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct FixtureService {
+        inner: Servicer,
+        state: Arc<Mutex<State>>,
+    }
+
+    impl Service for FixtureService {
         type Reader = oio::Reader;
         type Writer = oio::Writer;
         type Lister = oio::Lister;
@@ -107,6 +162,7 @@ mod listing_metadata_fixture {
         }
 
         async fn stat(&self, ctx: &OperationContext, path: &str, args: OpStat) -> Result<RpStat> {
+            self.state.lock().unwrap().stat_calls += 1;
             self.inner.stat(ctx, path, args).await
         }
 
@@ -115,7 +171,20 @@ mod listing_metadata_fixture {
         }
 
         fn write(&self, ctx: &OperationContext, path: &str, args: OpWrite) -> Result<Self::Writer> {
-            self.inner.write(ctx, path, args)
+            let concurrent = args.concurrent();
+            let inner = self.inner.write(ctx, path, args)?;
+            self.state
+                .lock()
+                .unwrap()
+                .concurrent
+                .entry(path.to_owned())
+                .or_default()
+                .push(concurrent);
+            Ok(Box::new(RecordingWriter {
+                inner,
+                path: path.to_owned(),
+                state: self.state.clone(),
+            }))
         }
 
         fn delete(&self, ctx: &OperationContext) -> Result<Self::Deleter> {
@@ -124,7 +193,7 @@ mod listing_metadata_fixture {
 
         fn list(&self, ctx: &OperationContext, path: &str, args: OpList) -> Result<Self::Lister> {
             let inner = self.inner.list(ctx, path, args)?;
-            Ok(Box::new(ListingMetadataLister { inner }))
+            Ok(Box::new(FixtureLister { inner }))
         }
 
         fn copy(
@@ -175,20 +244,53 @@ mod listing_metadata_fixture {
         }
     }
 
-    struct ListingMetadataLister {
+    struct FixtureLister {
         inner: oio::Lister,
     }
 
-    impl oio::List for ListingMetadataLister {
+    impl oio::List for FixtureLister {
         async fn next(&mut self) -> Result<Option<oio::Entry>> {
             let Some(entry) = self.inner.next().await? else {
                 return Ok(None);
             };
+            let name = entry.path().rsplit('/').next().unwrap_or(entry.path());
+            if name != "a.txt" {
+                return Ok(Some(entry));
+            }
             let mut builder = entry.metadata().clone().into_builder();
             builder
                 .etag(LISTING_ETAG)
                 .last_modified(Timestamp::from_millisecond(LISTING_MODIFIED_MS)?);
             Ok(Some(oio::Entry::new(entry.path(), builder.build())))
+        }
+    }
+
+    struct RecordingWriter {
+        inner: oio::Writer,
+        path: String,
+        state: Arc<Mutex<State>>,
+    }
+
+    impl oio::Write for RecordingWriter {
+        async fn write(&mut self, bs: Buffer) -> Result<()> {
+            let len = bs.len();
+            self.inner.write(bs).await?;
+            self.state
+                .lock()
+                .unwrap()
+                .write_sizes
+                .entry(self.path.clone())
+                .or_default()
+                .push(len);
+            Ok(())
+        }
+
+        async fn close(&mut self) -> Result<Metadata> {
+            self.inner.close().await
+        }
+
+        async fn abort(&mut self) -> Result<()> {
+            self.inner.abort().await
         }
     }
 }
@@ -565,6 +667,8 @@ fn js_read_ranges_reader_overlap_and_invalid_text() {
 #[cfg(feature = "memory")]
 #[test]
 fn js_write_options_expose_metadata_and_reject_invalid_multipart_tuning() {
+    let fixture = fixture::Fixture::new();
+    register_named("write-options", fixture.operator());
     let mut app = start_js(
         r#"
         import { mount, signal, Text, View } from "nsh";
@@ -574,7 +678,7 @@ fn js_write_options_expose_metadata_and_reject_invalid_multipart_tuning() {
 
         (async () => {
           try {
-            const store = OpenDAL.open("memory");
+            const store = OpenDAL.named("write-options");
             const check = (label, actual, expected) => {
               if (actual !== expected) {
                 throw new Error(label + ": got " + JSON.stringify(actual) + ", want " + JSON.stringify(expected));
@@ -582,7 +686,7 @@ fn js_write_options_expose_metadata_and_reject_invalid_multipart_tuning() {
             };
 
             // write(): HTTP metadata, user metadata, and multipart tuning.
-            await store.write("raw.bin", new Uint8Array([1, 2, 3]), {
+            await store.write("raw.bin", new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]), {
               contentType: "application/octet-stream",
               cacheControl: "max-age=60",
               contentDisposition: 'attachment; filename="raw.bin"',
@@ -590,7 +694,7 @@ fn js_write_options_expose_metadata_and_reject_invalid_multipart_tuning() {
               contentLanguage: "en, fr",
               userMetadata: { owner: "opendal", tag: "write" },
               chunk: 4,
-              concurrent: 2,
+              concurrent: 3,
             });
             const raw = await store.stat("raw.bin");
             check("raw contentType", raw.contentType, "application/octet-stream");
@@ -603,17 +707,17 @@ fn js_write_options_expose_metadata_and_reject_invalid_multipart_tuning() {
             check("raw contentMd5 absent", raw.contentMd5, undefined);
 
             // writeText(): forwards the same options.
-            await store.writeText("note.txt", "hello", {
+            await store.writeText("note.txt", "hello-chunks", {
               contentType: "text/plain",
               cacheControl: "no-cache",
               contentDisposition: "inline",
               contentEncoding: "identity",
               contentLanguage: "zh-CN",
               userMetadata: { owner: "text" },
-              chunk: 16,
-              concurrent: 3,
+              chunk: 5,
+              concurrent: 2,
             });
-            check("note text", await store.readText("note.txt"), "hello");
+            check("note text", await store.readText("note.txt"), "hello-chunks");
             const note = await store.stat("note.txt");
             check("note contentType", note.contentType, "text/plain");
             check("note cacheControl", note.cacheControl, "no-cache");
@@ -646,7 +750,7 @@ fn js_write_options_expose_metadata_and_reject_invalid_multipart_tuning() {
               contentLanguage: "ja",
               userMetadata: { owner: "writer", part: "all" },
               chunk: 8,
-              concurrent: 2,
+              concurrent: 4,
             });
             try {
               await writer.writeText("part-1-");
@@ -713,6 +817,18 @@ fn js_write_options_expose_metadata_and_reject_invalid_multipart_tuning() {
     );
 
     app.wait_for("text:ok").unwrap();
+    assert!(unregister_named("write-options").is_some());
+
+    assert_eq!(fixture.concurrent_for("raw.bin"), vec![3]);
+    assert_eq!(fixture.write_sizes_for("raw.bin"), vec![4, 4, 2]);
+    assert_eq!(fixture.concurrent_for("note.txt"), vec![2, 1]);
+    assert_eq!(&fixture.write_sizes_for("note.txt")[..3], &[5, 5, 2]);
+    assert_eq!(fixture.concurrent_for("stream.txt"), vec![4]);
+    assert_eq!(fixture.write_sizes_for("stream.txt"), vec![8, 5]);
+    for path in ["reject.bin", "reject.txt", "reject-writer.txt"] {
+        assert!(fixture.concurrent_for(path).is_empty(), "{path}");
+        assert!(fixture.write_sizes_for(path).is_empty(), "{path}");
+    }
 }
 
 #[cfg(feature = "memory")]
@@ -805,7 +921,8 @@ fn js_open_lister_streams_limits_closes_and_rejects_overlap() {
 #[cfg(feature = "memory")]
 #[test]
 fn js_list_and_open_lister_expose_listing_metadata_without_stat() {
-    register_named("listing-metadata", listing_metadata_fixture::operator());
+    let fixture = fixture::Fixture::new();
+    register_named("listing-metadata", fixture.operator());
     let mut app = start_js(
         r#"
         import { mount, signal, Text, View } from "nsh";
@@ -816,24 +933,30 @@ fn js_list_and_open_lister_expose_listing_metadata_without_stat() {
         (async () => {
           try {
             const store = OpenDAL.named("listing-metadata");
-            if (store.capabilities().stat) {
-              throw new Error("listing metadata fixture must not expose stat");
-            }
 
             await store.writeText("entries/a.txt", "a");
-            await store.writeText("entries/b.txt", "b");
+            await store.writeText("entries/plain.txt", "b");
 
             const expectedEtag = '"listing-etag"';
             const expectedMs = 1700000000123;
-            const checkEntry = (label, entry) => {
+            const checkEntry = (label, entry, expected) => {
               if (!entry.isFile) {
                 throw new Error(label + ": expected file: " + JSON.stringify(entry));
               }
-              if (entry.lastModifiedMs !== expectedMs) {
-                throw new Error(label + ": lastModifiedMs=" + entry.lastModifiedMs);
-              }
-              if (entry.etag !== expectedEtag) {
-                throw new Error(label + ": etag=" + entry.etag);
+              if (expected) {
+                if (entry.lastModifiedMs !== expectedMs) {
+                  throw new Error(label + ": lastModifiedMs=" + entry.lastModifiedMs);
+                }
+                if (entry.etag !== expectedEtag) {
+                  throw new Error(label + ": etag=" + entry.etag);
+                }
+              } else {
+                if (Object.prototype.hasOwnProperty.call(entry, "lastModifiedMs") || Object.prototype.hasOwnProperty.call(entry, "etag")) {
+                  throw new Error(label + ": expected omitted listing metadata: " + JSON.stringify(entry));
+                }
+                if (entry.lastModifiedMs !== undefined || entry.etag !== undefined) {
+                  throw new Error(label + ": unexpected listing metadata: " + JSON.stringify(entry));
+                }
               }
             };
 
@@ -842,8 +965,8 @@ fn js_list_and_open_lister_expose_listing_metadata_without_stat() {
               throw new Error("expected 2 listed entries, got " + listed.length);
             }
             const listedByName = Object.fromEntries(listed.map((entry) => [entry.name, entry]));
-            checkEntry("list a", listedByName["a.txt"]);
-            checkEntry("list b", listedByName["b.txt"]);
+            checkEntry("list a", listedByName["a.txt"], true);
+            checkEntry("list plain", listedByName["plain.txt"], false);
 
             const lister = await store.openLister("entries/");
             const streamedNames = [];
@@ -851,7 +974,7 @@ fn js_list_and_open_lister_expose_listing_metadata_without_stat() {
               for (;;) {
                 const entry = await lister.next();
                 if (entry === null) break;
-                checkEntry("lister " + entry.name, entry);
+                checkEntry("lister " + entry.name, entry, entry.name === "a.txt");
                 streamedNames.push(entry.name);
               }
             } finally {
@@ -859,7 +982,7 @@ fn js_list_and_open_lister_expose_listing_metadata_without_stat() {
               lister.dispose();
             }
             streamedNames.sort();
-            if (streamedNames.join(",") !== "a.txt,b.txt") {
+            if (streamedNames.join(",") !== "a.txt,plain.txt") {
               throw new Error("unexpected streamed names: " + JSON.stringify(streamedNames));
             }
 
@@ -876,6 +999,7 @@ fn js_list_and_open_lister_expose_listing_metadata_without_stat() {
 
     app.wait_for("text:ok").unwrap();
     assert!(unregister_named("listing-metadata").is_some());
+    assert_eq!(fixture.stat_calls(), 0);
 }
 
 #[cfg(feature = "fs")]

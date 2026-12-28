@@ -2,7 +2,7 @@
 
 Matches `nsh-api/types/nsh-opendal.d.ts` and crate-root Rust exports.
 
-`openLister` / `StorageLister`, listing `Entry` metadata, and the expanded `Stat`/`WriteOptions` fields below require `nsh-opendal` 0.0.3+ or a source checkout containing them; the published 0.0.2 release does not include them, and existing 0.0.2 calls remain compatible.
+`openLister` / `StorageLister`, listing `Entry` metadata, and the expanded `Stat`/`WriteOptions` fields below require `nsh-opendal` 0.0.3+ or a source checkout containing them; the published 0.0.2 release does not include them, and existing 0.0.2 TSX calls remain compatible because the added fields are optional. Rust callers matching `Entry`/`Stat`/`WriteOptions` exhaustively or using struct literals must add the new fields: use `..` in patterns and `..Default::default()` when constructing `WriteOptions` (or specify the new fields).
 
 ## TSX Module: `"nsh-opendal"`
 
@@ -67,7 +67,7 @@ Matches `nsh-api/types/nsh-opendal.d.ts` and crate-root Rust exports.
 - **`ReadOptions`**: `{ offset?, length?, ifMatch?, ifNoneMatch?, version? }`
 - **`WriteOptions`**: `{ contentType?, cacheControl?, contentDisposition?, contentEncoding?, contentLanguage?, userMetadata?, ifNotExists?, ifMatch?, chunk?, concurrent? }`
   - `userMetadata` is `Record<string, string>` and requires backend `write_with_user_metadata` support (`ENOTSUP` otherwise), including when passing `{}`.
-  - `chunk` and `concurrent` are multipart tuning options and must be positive integers: `0` rejects with `ERR_OUT_OF_RANGE`; fractional, negative, or overflowing JS numbers fail argument conversion with `TypeError`.
+  - `chunk` and `concurrent` are multipart tuning options: accept whole JS numbers that fit `u64`, then convert to platform `usize`. `0` rejects with `ERR_OUT_OF_RANGE`; negative, fractional, non-finite, or out-of-`u64` numbers fail JS argument conversion with `TypeError` (no `code`); a whole number that fits `u64` but exceeds `usize::MAX` on a 32-bit target rejects with `ERR_OUT_OF_RANGE` before OpenDAL is called.
 - **`Stat` optional fields**: `contentType`, `etag`, `lastModifiedMs`, `version`, `cacheControl`, `contentDisposition`, `contentEncoding`, `contentLanguage`, `contentMd5`, and `userMetadata` are omitted when the backend does not report them.
 - **`Entry`**: `{ path, name, mode, isFile, isDir, contentLength, lastModifiedMs?, etag? }`; `lastModifiedMs` and `etag` come from listing metadata on both `list()` and `openLister()` without extra `stat()` calls and are omitted when unavailable.
 - **`ListOptions`**: `{ recursive?, limit?, startAfter? }`
@@ -86,9 +86,11 @@ All OpenDAL errors reject with `Error & { code, syscall, path? }`:
 | `EINVAL` | Invalid config, same-file operation, or closed/blocked writer |
 | `EAGAIN` | Condition not matched (`ifNotExists` / `ifMatch`) or rate limited |
 | `EILSEQ` | Invalid UTF-8 in `readText` |
-| `ERR_OUT_OF_RANGE` | Range overflow, `limit: 0`, `expiresSecs: 0`, or non-positive `chunk`/`concurrent` |
+| `ERR_OUT_OF_RANGE` | Range overflow, `limit: 0`, `expiresSecs: 0`, zero `chunk`/`concurrent`, or `chunk`/`concurrent` above platform `usize` on 32-bit |
 | `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` | Service feature not enabled at compile time |
 | `EIO` | Other backend or transport failure |
+
+Negative, fractional, non-finite, or out-of-`u64` JS numbers for `chunk`/`concurrent` fail argument conversion with `TypeError` (no `code`) instead of one of these codes.
 
 ## Rust exports (`nsh_opendal`)
 
