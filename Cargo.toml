@@ -1,7 +1,7 @@
 [package]
 name = "nsh-opendal"
 description = "Unified cloud and object storage for Native Shell (NSH) apps, powered by Apache OpenDAL (an nshm)."
-version = "0.0.3"
+version = "0.0.4"
 edition = "2024"
 rust-version = "1.97"
 license = "Apache-2.0"
@@ -39,14 +39,14 @@ github = ["http-client", "opendal/services-github"]
 fs = ["opendal/services-fs"]
 
 [dependencies]
-nsh-core = "0.11"
+nsh-core = "0.12"
 # Use OpenDAL's standard simulation layer for capabilities derived from
 # primitives (for example recursive delete on list+delete services). Disable
 # the other facade defaults so transports, executors, and services stay opt-in.
 opendal = { version = "0.60", default-features = false, features = ["auto-simulate"] }
 # S3, R2, and OSS only need reqsign's HMAC signer. Enable that provider
 # directly so these features do not pull reqsign's full RustCrypto RSA/p256
-# bundle, which conflicts with QuickJS's rsa/sha2 requirement.
+# bundle.
 opendal-core = { version = "0.60", default-features = false, optional = true }
 futures-core = "0.3"
 log = "0.4"
@@ -60,10 +60,8 @@ url = { version = "2", optional = true }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
-# Keep this on `js-core`, not `js`: `js` enables nsh-js/crypto, whose
-# quickjs-jit-stdlib needs rsa's `sha2` feature, which exists in
-# 0.10.0-rc.19 but was removed in stable 0.10.0, while
-# reqsign-crypto-rustcrypto 1.0.0 resolves rsa 0.10.0.
-nsh-engine = { version = "0.11", default-features = false, features = ["js-core"] }
-nsh-testing = { version = "0.11", default-features = false }
+# Use the `js` feature (including NSH's crypto module) so `--all-features`
+# tests cover every backend alongside it.
+nsh-engine = { version = "0.12", default-features = false, features = ["js"] }
+nsh-testing = { version = "0.12", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

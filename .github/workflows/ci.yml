@@ -48,14 +48,10 @@ jobs:
       - uses: actions/checkout@v7
       - uses: native-shell/setup-nsh@v1
         with:
-          # Match the nsh-core 0.11 requirement in Cargo.toml.
-          version: "0.11"
-      # The TSX API does not vary by Cargo feature. Describing `memory` avoids
-      # the current dependency conflict between reqsign-crypto-rustcrypto's
-      # rsa 0.10.0 and quickjs-jit-stdlib's rsa/sha2 feature (present in
-      # rsa 0.10.0-rc.19, removed in stable 0.10.0), which the generated nsh
-      # workspace would otherwise introduce alongside the crate's all-features
-      # build.
+          # Match the nsh-core 0.12 requirement in Cargo.toml.
+          version: "0.12"
+      # The TSX API does not vary by Cargo feature. Describing `memory` keeps the
+      # compatibility check focused on the binding without building every backend.
       - run: nsh compat check --features memory
 
   consumer-e2e:
@@ -65,8 +61,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: native-shell/setup-nsh@v1
         with:
-          # Match the nsh-core 0.11 requirement in Cargo.toml.
-          version: "0.11"
+          # Match the nsh-core 0.12 requirement in Cargo.toml.
+          version: "0.12"
       - name: Check and test examples/tsx-app
         working-directory: examples/tsx-app
         env:
