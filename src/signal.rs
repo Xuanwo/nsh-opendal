@@ -1,6 +1,6 @@
 //! Cooperative cancellation for asynchronous storage operations.
 //!
-//! NSH 0.11 has no API to cancel a running `Later` task from JavaScript.
+//! NSH has no public API to cancel a running `Later` task from JavaScript.
 //! `AbortSignal` therefore listens for the standard `abort` event and races the
 //! operation future against that notification. Dropping the losing operation
 //! future cancels cooperative async work; an already-started blocking `fs`
@@ -79,7 +79,7 @@ impl Future for Aborted {
     }
 }
 
-/// A JS `AbortSignal` listened to through public NSH 0.11 APIs.
+/// A JS `AbortSignal` listened to through public NSH APIs.
 ///
 /// The bound `removeEventListener` callback is converted before the abort
 /// listener is installed, so setup failures reject without subscribing. Once

@@ -1,7 +1,7 @@
 //! Unified cloud and object storage for Native Shell (NSH) apps, powered by
 //! [Apache OpenDAL](https://opendal.apache.org) (an nshm).
 //!
-//! `nsh-opendal` is a thin Apache OpenDAL binding for NSH 0.11 (targeting
+//! `nsh-opendal` is a thin Apache OpenDAL binding for NSH 0.12 (targeting
 //! OpenDAL 0.60) exposed to both TSX and Rust apps through NSH's
 //! `#[native_module]` and `#[class]` machinery:
 //!

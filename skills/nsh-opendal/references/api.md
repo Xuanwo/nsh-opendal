@@ -2,9 +2,9 @@
 
 Matches `nsh-api/types/nsh-opendal.d.ts` and crate-root Rust exports.
 
-`openLister` / `StorageLister`, listing `Entry` metadata, and the expanded `Stat`/`WriteOptions` fields below require `nsh-opendal` 0.0.3+ or a source checkout containing them; the published 0.0.2 release does not include them, and existing 0.0.2 TSX calls remain compatible because the added fields are optional. Rust callers matching `Entry`/`Stat`/`WriteOptions` exhaustively or using struct literals must add the new fields: use `..` in patterns and `..Default::default()` when constructing `WriteOptions` (or specify the new fields).
+`openLister` / `StorageLister`, listing `Entry` metadata, and the expanded `Stat`/`WriteOptions` fields were added in 0.0.3. Existing TSX calls remain compatible because the added fields are optional. Rust callers matching `Entry`/`Stat`/`WriteOptions` exhaustively or using struct literals must include the new fields: use `..` in patterns and `..Default::default()` when constructing `WriteOptions` (or specify the fields).
 
-`deleteMany`, the `delete`/`copy`/`stat` options, `PresignReadOptions`, and `AbortSignal` cancellation also require `nsh-opendal` 0.0.3+ or a source checkout containing them. When migrating from 0.0.2, replace TSX `removeAll(path)` with `delete(path, { recursive: true })`; Rust callers must replace `Storage::remove_all` with `Storage::delete(path, Some(DeleteOptions { recursive: Some(true), ..Default::default() }))` and add the new trailing `Option<...>` argument (`None` for old behavior) to `Storage::{delete, stat, copy, presign_read}` (or use `opendal::Operator` directly).
+`deleteMany`, the `delete`/`copy`/`stat` options, `PresignReadOptions`, and `AbortSignal` cancellation were added in 0.0.3. When migrating from 0.0.2, replace TSX `removeAll(path)` with `delete(path, { recursive: true })`; Rust callers must replace `Storage::remove_all` with `Storage::delete(path, Some(DeleteOptions { recursive: Some(true), ..Default::default() }))` and add the trailing `Option<...>` argument (`None` for old behavior) to `Storage::{delete, stat, copy, presign_read}` (or use `opendal::Operator` directly).
 
 
 ## TSX Module: `"nsh-opendal"`
@@ -99,7 +99,7 @@ All OpenDAL errors reject with `Error & { code, kind, temporary, syscall, path? 
 
 `ConditionNotMatch` rejects with `code: "ERR_CONDITION_NOT_MATCH"` (`kind: "ConditionNotMatch"`): a supplied precondition (`ifNotExists`, `ifMatch`, ...) failed, so fail and re-evaluate the current state instead of retrying the same call unchanged. `temporary` is independent of `code` and `kind`: some services can mark a `ConditionNotMatch` temporary (for example TOS can mark a 409 condition mismatch temporary), but it remains only an OpenDAL retry classification hint; retry only when the application can safely replay the operation with fresh state. `RateLimited` retains `code: "EAGAIN"`. Reader and lister streams end after a backend error (a later `next()` returns `null`), and a failed writer `close()` blocks further writes and closes until `abort()` succeeds.
 
-Migration from 0.0.2: condition failures previously used `code: "EAGAIN"`, shared with rate limiting. Switch conditional-operation branches from `EAGAIN` to `ERR_CONDITION_NOT_MATCH` and re-evaluate state instead of retrying unchanged; `EAGAIN` now means rate limiting. `kind`, `temporary`, and `ERR_CONDITION_NOT_MATCH` require a source checkout containing this change; published 0.0.2 and earlier source builds expose only `code`, `syscall`, and `path`. Binding-side errors such as `EILSEQ`, argument `ERR_OUT_OF_RANGE`, a missing `OpenDAL.named` operator, and `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` do not include `kind` or `temporary`.
+Migration from 0.0.2: condition failures previously used `code: "EAGAIN"`, shared with rate limiting. Switch conditional-operation branches from `EAGAIN` to `ERR_CONDITION_NOT_MATCH` and re-evaluate state instead of retrying unchanged; `EAGAIN` now means rate limiting. `kind`, `temporary`, and `ERR_CONDITION_NOT_MATCH` were introduced in 0.0.3. Binding-side errors such as `EILSEQ`, argument `ERR_OUT_OF_RANGE`, a missing `OpenDAL.named` operator, and `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` do not include `kind` or `temporary`.
 
 | Code | Meaning |
 |---|---|
@@ -119,6 +119,8 @@ Migration from 0.0.2: condition failures previously used `code: "EAGAIN"`, share
 Negative, fractional, non-finite, or out-of-`u64` JS numbers for `chunk`/`concurrent` fail argument conversion with `TypeError` (no `code`) instead of one of these codes.
 
 ## Rust exports (`nsh_opendal`)
+
+The crate targets NSH 0.12 (`nsh-core ^0.12`).
 
 - `nsh_opendal::opendal` — Re-export of `opendal 0.60`.
 - `Storage::from_operator(op)` / `storage.operator()` — Convert between `opendal::Operator` and JS-exposed `Storage`.

@@ -7,7 +7,7 @@ Unified cloud and object storage for [Native Shell (NSH)](https://github.com/lon
 
 Read, write, stream, list, and presign objects across S3, Cloudflare R2, MinIO, Aliyun OSS, GCS, Azure Blob, WebDAV, HTTP, Google Drive, Dropbox, OneDrive, GitHub, local filesystem, and in-memory storage — with one API from TSX and Rust.
 
-It is an [nshm](https://longbridge.github.io/nsh/docs/nshm), so a TSX app needs no Rust code of its own. The crate targets **NSH 0.11** and **Apache OpenDAL 0.60**; the latest published release is 0.0.2.
+It is an [nshm](https://longbridge.github.io/nsh/docs/nshm), so a TSX app needs no Rust code of its own. The crate targets **NSH 0.12** and **Apache OpenDAL 0.60**.
 
 ## Quick start
 
@@ -23,7 +23,7 @@ Or from GitHub:
 nsh add github:native-shell/nsh-opendal --features s3
 ```
 
-The published 0.0.2 release does not include `openLister` / `StorageLister`, listing entry metadata, the expanded `Stat`/`WriteOptions` fields and multipart tuning, operation options, `deleteMany`, presign response overrides, or cooperative cancellation documented below; those require `nsh-opendal` 0.0.3+ or a source checkout containing them. To install from a local source checkout:
+To install from a local source checkout:
 
 ```sh
 nsh add --path ../nsh-opendal --features s3
@@ -123,8 +123,6 @@ try {
 
 ### Stream large directory listings
 
-`openLister` / `StorageLister` require `nsh-opendal` 0.0.3+ or a source checkout containing them; the published 0.0.2 release only provides `list()`.
-
 Use `openLister` instead of `list()` for large prefixes or when you may stop early. `list()` collects entries across pages before truncating to `limit`, while `openLister` yields entries incrementally from `next()`:
 
 ```tsx
@@ -143,11 +141,11 @@ try {
 
 `next()` resolves to `null` at EOF or after `close()`; overlapping `next()` calls reject immediately with `TypeError`, and `limit: 0` rejects with `ERR_OUT_OF_RANGE`. `close()` waits for any pending `next()` to finish and does not cancel an in-flight request. `startAfter` follows the same rules as `list()`: backends that do not support it reject with `ENOTSUP`, and entry order is backend-defined, not a generic pagination cursor.
 
-Entries from both `list()` and `openLister()` include `lastModifiedMs` and `etag` when the backend provides them in listing metadata, without extra `stat()` calls. These fields are source-only until the next release and are omitted when the backend does not report them.
+Entries from both `list()` and `openLister()` include `lastModifiedMs` and `etag` when the backend provides them in listing metadata, without extra `stat()` calls. These fields are omitted when the backend does not report them.
 
 ### Write HTTP metadata and tune multipart uploads
 
-The expanded `Entry`, `Stat`, and `WriteOptions` fields documented here are source-only until the next release; the published 0.0.2 crate does not include them. Existing TSX calls remain compatible because the added fields are optional. Rust callers that construct these structs with struct literals or destructure them exhaustively must account for the new fields: use `..` in patterns and `..Default::default()` when building `WriteOptions` (or specify the new fields).
+Existing TSX calls remain compatible because the optional fields are backward-compatible. Rust callers that construct `Entry`, `Stat`, or `WriteOptions` with struct literals or destructure them exhaustively must account for the fields added in 0.0.3: use `..` in patterns and `..Default::default()` when building `WriteOptions` (or specify the fields).
 
 `write`, `writeText`, and `openWriter` accept HTTP metadata (`contentEncoding`, `contentLanguage`), custom `userMetadata`, and multipart tuning (`chunk`, `concurrent`). `stat()` returns `cacheControl`, `contentDisposition`, `contentEncoding`, `contentLanguage`, `contentMd5`, and `userMetadata` when the backend provides them:
 
@@ -186,7 +184,7 @@ await store.delete("reports/2025/", { recursive: true });
 await store.delete("lock.json", { ifMatch: etag });
 ```
 
-`deleteMany` and `delete(path, options)` require `nsh-opendal` 0.0.3+ or a source checkout containing them; published 0.0.2 only has single-path `delete(path)` and `removeAll(path)` (removed in 0.0.3).
+Migration from 0.0.2: replace `removeAll(path)` with `delete(path, { recursive: true })`.
 
 ### Copy, conditional stat, and cooperative cancellation
 
@@ -214,7 +212,7 @@ Aborting rejects with `code: "ABORT_ERR"` and `name: "AbortError"` and drops the
 
 Cancellation is cooperative and limited by work already started. A blocking `fs` copy may finish creating or writing the destination after `ABORT_ERR`; a remote request, multipart copy, or multipart upload already accepted by a service may continue or leave remote multipart state, because dropping the future does not issue an abort or roll back. `openWriter` multipart uploads use `StorageWriter.abort()`, not `AbortSignal`, and `stat` only stops waiting.
 
-`CopyOptions`, `StatOptions`, and `signal` require `nsh-opendal` 0.0.3+ or a source checkout; published 0.0.2 has only plain `copy(from, to)` and `stat(path)`.
+`CopyOptions`, `StatOptions`, and `signal` were added in 0.0.3; existing `copy(from, to)` and `stat(path)` calls keep working with the options argument omitted.
 
 ### Display private images in `<Image>`
 
@@ -241,7 +239,7 @@ const { url } = await store.presignRead("reports/q4.pdf", 300, {
 });
 ```
 
-OpenDAL forwards overrides to the signing backend, and support varies by service: S3, R2, and GCS support all three; OSS applies content disposition and cache control; Azblob applies content disposition only; HTTP ignores them. Azblob user-delegation credentials reject `overrideContentDisposition` with `ENOTSUP` in OpenDAL 0.60 because delegation signing accepts no query options. `PresignReadOptions` requires `nsh-opendal` 0.0.3+ or a source checkout; published 0.0.2 accepts only `presignRead(path, expiresSecs)`.
+OpenDAL forwards overrides to the signing backend, and support varies by service: S3, R2, and GCS support all three; OSS applies content disposition and cache control; Azblob applies content disposition only; HTTP ignores them. Azblob user-delegation credentials reject `overrideContentDisposition` with `ENOTSUP` in OpenDAL 0.60 because delegation signing accepts no query options. `PresignReadOptions` was added in 0.0.3; `presignRead(path, expiresSecs)` remains valid when no overrides are needed.
 
 ### Keep credentials and layers in Rust (`OpenDAL.named`)
 
@@ -380,7 +378,7 @@ try {
 
 A failed reader or lister stream ends, so later `next()` calls return `null`; a failed `StorageWriter.close()` blocks further writes and closes until `abort()` succeeds. These handles do not transparently resume or replay a failed call.
 
-Migration from 0.0.2: condition failures previously used `code: "EAGAIN"`, shared with rate limiting. Switch conditional-operation branches from `EAGAIN` to `ERR_CONDITION_NOT_MATCH` and re-evaluate state instead of retrying unchanged; `EAGAIN` now means rate limiting. `kind`, `temporary`, and `ERR_CONDITION_NOT_MATCH` are available only in a source checkout containing this change; published 0.0.2 and earlier source builds expose only `code`, `syscall`, and `path`. Binding-generated errors (such as `EILSEQ`, argument validation `ERR_OUT_OF_RANGE`, a missing `OpenDAL.named` operator, or `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`) also omit `kind` and `temporary`.
+Migration from 0.0.2: condition failures previously used `code: "EAGAIN"`, shared with rate limiting. Switch conditional-operation branches from `EAGAIN` to `ERR_CONDITION_NOT_MATCH` and re-evaluate state instead of retrying unchanged; `EAGAIN` now means rate limiting. `kind`, `temporary`, and `ERR_CONDITION_NOT_MATCH` were introduced in 0.0.3. Binding-generated errors (such as `EILSEQ`, argument validation `ERR_OUT_OF_RANGE`, a missing `OpenDAL.named` operator, or `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`) omit `kind` and `temporary`.
 
 | Code | Meaning |
 |---|---|
@@ -410,7 +408,23 @@ This repository ships an agent skill in [`skills/nsh-opendal/`](skills/nsh-opend
 - **Range reads.** An explicit `length` in `read` / `readText` / `openReader` returns up to `length` bytes and stops cleanly at EOF rather than failing on shorter objects; `length: 0` returns empty bytes.
 - **Streaming lifecycle.** `StorageReader.next()` and `StorageLister.next()` reject overlapping calls immediately with a `TypeError`. `StorageLister.close()` waits for any pending `next()` to finish and does not cancel an in-flight request; `next()` resolves `null` at EOF or after `close()`. On `StorageWriter`, a failed or cancelled `close()` keeps the writer available for `abort()` while blocking further writes and closes until `abort()` succeeds; dropping an unclosed writer starts a best-effort background `abort()` when opened on a Tokio runtime.
 - **Simulated capabilities (`auto-simulate`).** The crate enables OpenDAL's standard simulation layer. Recursive delete is derived from native list + delete on services supporting both. On services without native directory stat, an unconditional `stat("dir/")` (path ending in `/`) and `exists("dir/")` are derived via a one-entry listing, so they may issue an extra listing request and report a non-empty prefix as a directory; conditional/versioned stat is not simulated and follows service capability. Use a trailing `/` for directory paths.
-- **Feature compatibility with NSH JS crypto.** `s3`, `r2`, and `oss` enable only `reqsign`'s default HMAC signer so they resolve cleanly alongside `nsh-engine`'s default `js` feature. `gcs`, `gdrive`, and `azblob` enable `opendal/reqsign-rustcrypto`, which currently requires `rsa 0.10.0` (conflicting with `nsh-js`'s `crypto` feature on `rsa 0.10.0-rc.19`).
+- **Features and NSH JS crypto.** `s3`, `r2`, and `oss` enable only `reqsign`'s HMAC signer instead of the full RustCrypto RSA/P-256 bundle; `gcs`, `gdrive`, and `azblob` enable `opendal/reqsign-rustcrypto`. NSH 0.12's `quickjs-jit-stdlib` uses `rsa 0.10.0`, so all features can be enabled alongside NSH's default `js` crypto (NSH 0.11 could not combine `gcs`/`gdrive`/`azblob` with `js` crypto).
+
+## Migrating from 0.0.3
+
+Upgrade the app's Native Shell CLI and host to 0.12 before using `nsh-opendal` 0.0.4. This release depends on `nsh-core = "0.12"`; 0.0.3 requires `nsh-core ^0.11` and cannot share types with a 0.12 host.
+
+Cargo treats `0.0.x` versions as incompatible, so `^0.0.3` only accepts `0.0.3` and `nsh update` will not select `0.0.4`. Update the requirement explicitly:
+
+```sh
+nsh add nsh-opendal@0.0.4
+```
+
+`nsh add` keeps the features already listed for `nsh-opendal`. Alternatively, change the requirement in `nsh.json` to `^0.0.4` and run `nsh update nsh-opendal`. For an app with its own Rust crate, `nsh add` also updates that crate's `Cargo.toml`; a standalone host should update `nsh-opendal = "0.0.4"` and its direct `nsh-core`/`nsh-base` requirements to `^0.12`.
+
+TSX and `nsh-opendal` Rust APIs are unchanged from 0.0.3. The `nsh-api/` TypeScript declarations and the API introduction versions in `nsh-api/since.txt` are unchanged. The binding still targets Apache OpenDAL 0.60. NSH 0.12 itself has separate breaking changes; follow its upgrade guide for the rest of the app.
+
+NSH 0.12 updated `quickjs-jit-stdlib` to `rsa 0.10.0`, so `gcs`, `gdrive`, and `azblob` can now be enabled together with NSH's default `js` crypto feature. On NSH 0.11 those features conflicted.
 
 ## Migrating from 0.0.2
 
