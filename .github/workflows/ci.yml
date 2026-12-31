@@ -76,6 +76,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Install clang and llvm-ar for wasm32 C crates
+        run: sudo apt-get update && sudo apt-get install -y clang llvm
       - run: rustup target add wasm32-unknown-unknown
       - uses: native-shell/setup-nsh@v1
         with:
