@@ -38,7 +38,7 @@ In `nsh.json`, features are recorded under `"dependencies"`:
 
 `nsh-opendal` 0.0.4 requires NSH 0.12 (`nsh-core ^0.12`). Upgrading from `^0.0.3` requires an explicit requirement update because Cargo's `^0.0.3` range excludes 0.0.4; `nsh add nsh-opendal@0.0.4` keeps the listed features.
 
-- **Targets**: HTTP-backed services use OpenDAL's native `reqwest` + Tokio runtime. For apps that also build `--target web`, either scope `nsh-opendal` to native targets in `nsh.json` (`"targets": ["macos", "windows", "linux", "ios", "android"]`) with a `"resolve": { "alias": { "nsh-opendal": "./src/storage-web.ts" } }` shim, or verify your chosen features on `wasm32-unknown-unknown`.
+- **Targets**: Desktop (macOS, Windows, Linux), mobile (iOS, Android), and Web (`--target web` / `wasm32-unknown-unknown`) are supported. On Web, all services except `fs` run through `reqwest`'s browser `fetch` transport and `wasm-bindgen-futures` — remote endpoints require CORS headers (and matching CSP `connect-src`). `fs` and `updater` are native-only (`fs` does not compile for `wasm32`; `updater` is omitted on `wasm32`), so do not enable `fs` in a Web build. If Cargo resolves a newer `wasm-bindgen` crate than `nsh`'s bundled CLI, install the matching `wasm-bindgen` CLI on `PATH`.
 - **JS crypto compatibility**: `s3`, `r2`, and `oss` use `reqsign`'s default HMAC signer; `gcs`, `gdrive`, and `azblob` pull `opendal/reqsign-rustcrypto`. With NSH 0.12 (`quickjs-jit-stdlib` using `rsa 0.10.0`), all nsh-opendal features work alongside NSH's default `js` crypto feature; NSH 0.11 could not combine `gcs`/`gdrive`/`azblob` with it.
 
 ## Choose `OpenDAL.open` vs `OpenDAL.named`

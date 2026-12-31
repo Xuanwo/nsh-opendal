@@ -63,7 +63,7 @@ Matches `nsh-api/types/nsh-opendal.d.ts` and crate-root Rust exports.
 - `writeText(text: string): Promise<void>`
 - `close(): Promise<void>` — Commits upload. If `close()` fails or is cancelled, further `write()`/`close()` calls reject until `abort()` succeeds.
 - `abort(): Promise<void>` — Discards uncommitted multipart upload; retryable on failure.
-- `dispose()` / `[Symbol.dispose]()` — Dropping an unclosed writer starts a best-effort background `abort()` if opened on a Tokio runtime.
+- `dispose()` / `[Symbol.dispose]()` — Dropping an unclosed writer starts a best-effort background `abort()` (on a Tokio runtime on native targets, or via `wasm-bindgen-futures` on Web).
 
 ### Option types
 
@@ -127,4 +127,4 @@ The crate targets NSH 0.12 (`nsh-core ^0.12`).
 - `register_named(name, op)` / `unregister_named(name)` / `named_operator(name)` — Process-wide named operators.
 - `NamedOperators` — Engine-scoped registry (`EngineContext::default().with(named)`).
 - `available_services()` / `is_service_available(scheme)` — Compiled service discovery.
-- `nsh_opendal::updater::{UpdaterRouter, install_updater_transport}` (`updater` feature) — Private object-storage transport for `nsh/updater`.
+- `nsh_opendal::updater::{UpdaterRouter, install_updater_transport}` (`updater` feature, native targets only) — Private object-storage transport for `nsh/updater`.
