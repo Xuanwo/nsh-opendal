@@ -55,6 +55,30 @@ function App() {
         throw new Error(`unexpected s3 presign url: ${signed.url}`);
       }
 
+      const r2 = OpenDAL.open("r2", {
+        bucket: "example-bucket",
+        account_id: "example-account",
+        access_key_id: "example-r2-ak",
+        secret_access_key: "example-r2-sk",
+      });
+      const r2Signed = await r2.presignRead("hello.txt", 60);
+      r2.dispose();
+      if (!r2Signed.url.includes("example-r2-ak")) {
+        throw new Error(`unexpected r2 presign url: ${r2Signed.url}`);
+      }
+
+      const oss = OpenDAL.open("oss", {
+        bucket: "example-bucket",
+        endpoint: "https://oss-cn-hangzhou.aliyuncs.com",
+        access_key_id: "example-oss-ak",
+        access_key_secret: "example-oss-sk",
+      });
+      const ossSigned = await oss.presignRead("hello.txt", 60);
+      oss.dispose();
+      if (!ossSigned.url.includes("example-bucket")) {
+        throw new Error(`unexpected oss presign url: ${ossSigned.url}`);
+      }
+
       const loc = (globalThis as { location?: { origin?: string } }).location;
       if (loc?.origin && loc.origin.startsWith("http")) {
         const http = OpenDAL.open("http", { endpoint: loc.origin });
