@@ -346,8 +346,8 @@ Only the features you enable are compiled into your app:
 | `dropbox` | no | Dropbox (`"dropbox"`) |
 | `onedrive` | no | Microsoft OneDrive (`"onedrive"`) |
 | `github` | no | GitHub repository contents (`"github"`) |
-| `fs` | no | Local filesystem (`"fs"`) |
-| `updater` | no | `nsh_opendal::updater::UpdaterRouter` for private OTA / extension updates |
+| `fs` | no | Local filesystem (`"fs"`, native targets only — does not compile for `wasm32`) |
+| `updater` | no | `nsh_opendal::updater::UpdaterRouter` for private OTA / extension updates (native targets only) |
 
 ## Error codes
 
@@ -404,9 +404,9 @@ This repository ships an agent skill in [`skills/nsh-opendal/`](skills/nsh-opend
 ## Good to know
 
 - **Thin binding by design.** `OpenDAL.open(scheme, config)` delegates directly to `opendal::Operator::via_iter` and uses OpenDAL's built-in `reqwest` HTTP transport. There are no hardcoded read/list/in-flight byte limits and no binding-level network, filesystem, or credential interception.
-- **Platforms and Web target.** Native desktop (macOS, Windows, Linux) and mobile (iOS, Android) targets are supported. HTTP-backed services use native `reqwest` + Tokio; if your app also packages for `--target web`, scope `nsh-opendal` to native `"targets"` in `nsh.json` with a web alias shim.
+- **Platforms and Web target.** Desktop (macOS, Windows, Linux), mobile (iOS, Android), and Web (`--target web` / `wasm32-unknown-unknown`) are supported. On Web, all services except `fs` compile and run via `reqwest`'s browser `fetch` transport and `wasm-bindgen-futures`; remote storage endpoints must allow browser CORS (and your page CSP `connect-src` must allow those origins). `fs` and `updater` are native-only (`fs` fails to compile for `wasm32`, while `updater` is omitted on `wasm32`), so keep `fs` out of Web target features. When building `--target web`, ensure `wasm-bindgen` on `PATH` matches the `wasm-bindgen` crate version resolved in your lockfile if `nsh`'s bundled CLI version differs.
 - **Range reads.** An explicit `length` in `read` / `readText` / `openReader` returns up to `length` bytes and stops cleanly at EOF rather than failing on shorter objects; `length: 0` returns empty bytes.
-- **Streaming lifecycle.** `StorageReader.next()` and `StorageLister.next()` reject overlapping calls immediately with a `TypeError`. `StorageLister.close()` waits for any pending `next()` to finish and does not cancel an in-flight request; `next()` resolves `null` at EOF or after `close()`. On `StorageWriter`, a failed or cancelled `close()` keeps the writer available for `abort()` while blocking further writes and closes until `abort()` succeeds; dropping an unclosed writer starts a best-effort background `abort()` when opened on a Tokio runtime.
+- **Streaming lifecycle.** `StorageReader.next()` and `StorageLister.next()` reject overlapping calls immediately with a `TypeError`. `StorageLister.close()` waits for any pending `next()` to finish and does not cancel an in-flight request; `next()` resolves `null` at EOF or after `close()`. On `StorageWriter`, a failed or cancelled `close()` keeps the writer available for `abort()` while blocking further writes and closes until `abort()` succeeds; dropping an unclosed writer starts a best-effort background `abort()` (on a Tokio runtime on native targets, or via `wasm-bindgen-futures` on Web).
 - **Simulated capabilities (`auto-simulate`).** The crate enables OpenDAL's standard simulation layer. Recursive delete is derived from native list + delete on services supporting both. On services without native directory stat, an unconditional `stat("dir/")` (path ending in `/`) and `exists("dir/")` are derived via a one-entry listing, so they may issue an extra listing request and report a non-empty prefix as a directory; conditional/versioned stat is not simulated and follows service capability. Use a trailing `/` for directory paths.
 - **Features and NSH JS crypto.** `s3`, `r2`, and `oss` enable only `reqsign`'s HMAC signer instead of the full RustCrypto RSA/P-256 bundle; `gcs`, `gdrive`, and `azblob` enable `opendal/reqsign-rustcrypto`. NSH 0.12's `quickjs-jit-stdlib` uses `rsa 0.10.0`, so all features can be enabled alongside NSH's default `js` crypto (NSH 0.11 could not combine `gcs`/`gdrive`/`azblob` with `js` crypto).
 

@@ -20,7 +20,7 @@ Only services whose Cargo feature is enabled in `nsh.json` or `Cargo.toml` are a
 | `dropbox` | `dropbox` | no | no | Dropbox. |
 | `onedrive` | `onedrive` | no | no | Microsoft OneDrive. |
 | `github` | `github` | no | no | GitHub repository contents. |
-| `fs` | `fs` | no | no | Local filesystem. |
+| `fs` | `fs` | no | no | Local filesystem (native targets only; does not compile for Web / `wasm32`). |
 
 ## Option and capability notes
 

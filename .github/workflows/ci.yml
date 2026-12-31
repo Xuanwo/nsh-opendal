@@ -71,6 +71,46 @@ jobs:
           nsh check
           nsh test
 
+  consumer-web-e2e:
+    name: Consumer Web E2E (nsh CLI)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install clang and llvm-ar for wasm32 C crates
+        run: sudo apt-get update && sudo apt-get install -y clang llvm
+      - run: rustup target add wasm32-unknown-unknown
+      - name: Install matching wasm-bindgen CLI
+        run: |
+          ver="$(cargo metadata --filter-platform wasm32-unknown-unknown --format-version 1 \
+            | jq -r '.packages[] | select(.name == "wasm-bindgen") | .version' | head -n 1)"
+          echo "Installing wasm-bindgen ${ver}"
+          tarball="wasm-bindgen-${ver}-x86_64-unknown-linux-musl.tar.gz"
+          curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${ver}/${tarball}" -o "/tmp/${tarball}"
+          tar -xzf "/tmp/${tarball}" -C /tmp
+          sudo install -m 0755 "/tmp/wasm-bindgen-${ver}-x86_64-unknown-linux-musl/wasm-bindgen" /usr/local/bin/wasm-bindgen
+          wasm-bindgen --version
+      - uses: native-shell/setup-nsh@v1
+        with:
+          # Match the nsh-core 0.12 requirement in Cargo.toml.
+          version: "0.12"
+      - name: Test and package examples/tsx-app for Web
+        working-directory: examples/tsx-app
+        env:
+          RUSTFLAGS: ""
+          NSH_EXPECT_WEB: "1"
+        run: |
+          nsh test --target web
+          nsh package --target web
+
+  wasm:
+    name: Clippy (Web / wasm32)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --target wasm32-unknown-unknown --lib --no-default-features --features "memory,s3,r2,oss,gcs,azblob,webdav,http,gdrive,dropbox,onedrive,github,updater"
+
   android:
     name: Clippy (Android)
     runs-on: ubuntu-latest
