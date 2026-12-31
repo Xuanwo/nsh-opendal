@@ -6,7 +6,7 @@
   "dependencies": {
     "nsh-opendal": {
       "path": "../..",
-      "features": ["memory", "s3", "r2", "oss"]
+      "features": ["memory", "s3", "r2", "oss", "http"]
     }
   }
 }

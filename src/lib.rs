@@ -25,7 +25,7 @@ mod error;
 mod service;
 mod signal;
 mod storage;
-#[cfg(feature = "updater")]
+#[cfg(all(feature = "updater", not(target_arch = "wasm32")))]
 pub mod updater;
 
 use nsh_core::prelude::*;

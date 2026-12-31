@@ -800,6 +800,7 @@ async fn open_lister_inner(
         .map_err(|err| error::from_opendal(err, "openLister", Some(&path)))?;
 
     Ok(StorageLister {
+        #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
         state: Arc::new(ListerState {
             path,
             inner: Mutex::new(ListerInner {
@@ -933,6 +934,7 @@ async fn open_reader_inner(
         (Some(stream), skip, opts.length, false)
     };
     Ok(StorageReader {
+        #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
         state: Arc::new(ReaderState {
             path,
             inner: Mutex::new(ReaderInner {
@@ -1027,6 +1029,7 @@ struct WriterInner {
 struct WriterState {
     path: String,
     inner: Mutex<WriterInner>,
+    #[cfg(not(target_arch = "wasm32"))]
     runtime: Option<tokio::runtime::Handle>,
 }
 
@@ -1125,14 +1128,25 @@ impl Drop for WriterState {
             return;
         };
         inner.phase = WriterPhase::Aborted;
-        let Some(runtime) = self.runtime.take() else {
-            return;
-        };
-        runtime.spawn(async move {
-            if writer.abort().await.is_err() {
-                log::warn!("nsh-opendal: background abort of an abandoned writer failed");
-            }
-        });
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(runtime) = self.runtime.take() else {
+                return;
+            };
+            runtime.spawn(async move {
+                if writer.abort().await.is_err() {
+                    log::warn!("nsh-opendal: background abort of an abandoned writer failed");
+                }
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            wasm_bindgen_futures::spawn_local(async move {
+                if writer.abort().await.is_err() {
+                    log::warn!("nsh-opendal: background abort of an abandoned writer failed");
+                }
+            });
+        }
     }
 }
 
@@ -1178,6 +1192,7 @@ async fn open_writer_inner(
     opts: WriteOptions,
     tuning: WriteTuning,
 ) -> Result<StorageWriter, JsError> {
+    #[cfg(not(target_arch = "wasm32"))]
     let runtime = tokio::runtime::Handle::try_current().ok();
     let mut req = op.writer_with(&path);
     if let Some(ref ct) = opts.content_type {
@@ -1220,6 +1235,7 @@ async fn open_writer_inner(
                 writer: Some(writer),
                 phase: WriterPhase::Open,
             }),
+            #[cfg(not(target_arch = "wasm32"))]
             runtime,
         }),
     })

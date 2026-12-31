@@ -16,9 +16,10 @@ categories = ["api-bindings", "filesystem", "gui"]
 default = ["memory"]
 # In-memory storage backend; lightweight and ideal for local state or tests.
 memory = ["opendal/services-memory"]
-# OpenDAL's built-in reqwest HTTP transport and Tokio executor. Enabled
-# automatically by HTTP-backed services.
-http-client = ["opendal/http-transport-reqwest", "opendal/executors-tokio"]
+# OpenDAL's built-in reqwest HTTP transport (plus Tokio executor on native
+# targets; wasm32 uses wasm-bindgen-futures). Enabled automatically by
+# HTTP-backed services.
+http-client = ["opendal/http-transport-reqwest"]
 # Private object storage transport for `nsh/updater` via
 # `nsh_core::runtime::set_updater_transport`.
 updater = ["dep:futures-util", "dep:percent-encoding", "dep:url"]
@@ -50,14 +51,18 @@ opendal = { version = "0.60", default-features = false, features = ["auto-simula
 opendal-core = { version = "0.60", default-features = false, optional = true }
 futures-core = "0.3"
 log = "0.4"
-tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
+tokio = { version = "1", default-features = false, features = ["sync"] }
 
 futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
 percent-encoding = { version = "2", optional = true }
 url = { version = "2", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+opendal = { version = "0.60", default-features = false, features = ["executors-tokio"] }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "sync", "time"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen-futures = "0.4"
 
 [dev-dependencies]
 # Use the `js` feature (including NSH's crypto module) so `--all-features`

@@ -141,9 +141,21 @@ fn normalize_scheme(scheme: &str) -> String {
     scheme.trim().to_ascii_lowercase().replace('_', "-")
 }
 
-/// Ensures OpenDAL's built-in service registry, HTTP transport, and Tokio
-/// executor (when enabled) are initialized.
+#[cfg(target_arch = "wasm32")]
+struct WasmExecutor;
+
+#[cfg(target_arch = "wasm32")]
+impl opendal::Execute for WasmExecutor {
+    fn execute(&self, f: opendal::raw::BoxedStaticFuture<()>) {
+        wasm_bindgen_futures::spawn_local(f);
+    }
+}
+
+/// Ensures OpenDAL's built-in service registry, HTTP transport, and platform
+/// executor are initialized.
 pub(crate) fn ensure_opendal_initialized() {
+    #[cfg(target_arch = "wasm32")]
+    opendal::Executor::install_default(WasmExecutor);
     opendal::install_default();
 }
 
